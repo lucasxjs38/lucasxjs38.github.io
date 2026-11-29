@@ -273,20 +273,22 @@ const FRAG = /* glsl */`
 
     // keep the dark asphalt dark: dim reflections of the flat night sky,
     // keep the bright things (lamps, lit container faces, moon) punchy
+    // compress the sun's mirror image so the wet ground keeps texture
+    refl = refl / (1.0 + refl * 0.45);
     float reflLum = dot(refl, vec3(0.2126, 0.7152, 0.0722));
-    refl *= mix(0.45, 1.08, smoothstep(0.002, 0.055, reflLum));
+    refl *= mix(0.52, 1.20, smoothstep(0.002, 0.055, reflLum));
 
     // cool harbor tint + ring highlight
-    vec3 tinted = mix(refl, refl * vec3(0.80, 0.93, 1.12), 0.6);
+    vec3 tinted = mix(refl, refl * vec3(1.00, 0.985, 0.95), 0.55);
     tinted += uTint * 0.075 * wet;
     tinted += uTint * ringA * 0.30 * wet;
-    tinted += vec3(0.62, 0.78, 0.92) * ringA * 0.20 * wet;
+    tinted += vec3(0.95, 0.86, 0.70) * ringA * 0.20 * wet;
 
     /* --- alpha, hard-capped so it never becomes a mirror ---------- */
-    float alpha = wet * graze * 0.55;
+    float alpha = wet * graze * 0.40;
     alpha += ringA * (0.35 + 0.65 * wet) * 0.33;
     alpha = max(alpha, 0.03 * graze);
-    alpha = clamp(alpha, 0.0, 0.55);
+    alpha = clamp(alpha, 0.0, 0.42);
 
     /* --- fade with scene fog so the overlay dies at the horizon --- */
     float dist = camDist;
@@ -301,8 +303,8 @@ const FRAG = /* glsl */`
 
     gl_FragColor = vec4(tinted, alpha);
 
-    #include <tonemapping_fragment>
-    #include <colorspace_fragment>
+    // NOTE: output stays linear here; the composer's OutputPass does the
+    // tone map + sRGB encode once for the whole frame (no double grade).
   }
 `;
 
@@ -398,15 +400,17 @@ const PUDDLE_FRAG = /* glsl */`
 
     vec2 uv = vUv4.xy / max(vUv4.w, 1e-4);
     vec3 refl = texture2D(tDiffuse, uv + jitter * 1.9).rgb;
+    // compress the sun's mirror image so the wet ground keeps texture
+    refl = refl / (1.0 + refl * 0.45);
     float reflLum = dot(refl, vec3(0.2126, 0.7152, 0.0722));
-    refl *= mix(0.45, 1.08, smoothstep(0.002, 0.055, reflLum));
-    vec3 tinted = mix(refl, refl * vec3(0.82, 0.94, 1.13), 0.6);
+    refl *= mix(0.52, 1.20, smoothstep(0.002, 0.055, reflLum));
+    vec3 tinted = mix(refl, refl * vec3(1.00, 0.985, 0.95), 0.55);
     tinted += uTint * 0.04 + uTint * ringA * 0.28;
-    tinted += vec3(0.5, 0.65, 0.8) * ringA * 0.10;
+    tinted += vec3(0.90, 0.82, 0.66) * ringA * 0.10;
 
     float alpha = edge * (0.20 + 0.25 * fres);
     alpha += edge * ringA * 0.18;
-    alpha = clamp(alpha, 0.0, 0.55);
+    alpha = clamp(alpha, 0.0, 0.42);
 
     float dist = distance(cameraPosition, vWorldPos);
     float fog = 0.0;
@@ -420,8 +424,8 @@ const PUDDLE_FRAG = /* glsl */`
 
     gl_FragColor = vec4(tinted, alpha);
 
-    #include <tonemapping_fragment>
-    #include <colorspace_fragment>
+    // NOTE: output stays linear here; the composer's OutputPass does the
+    // tone map + sRGB encode once for the whole frame (no double grade).
   }
 `;
 
@@ -514,7 +518,7 @@ export function createWetGround({
       map: asphalt,
       bumpMap: asphalt,
       bumpScale: 0.02,
-      color: 0x3c4148,
+      color: 0x33373d,
       roughness: 0.40,
       metalness: 0.12,
     });
@@ -573,7 +577,7 @@ export function createWetGround({
     clipBias: 0.0025,
     textureWidth: reflectionResolution,
     textureHeight: reflectionResolution,
-    color: 0x9fb4c8,
+    color: 0xa89a86,
     multisample: 0,
     shader,
   });

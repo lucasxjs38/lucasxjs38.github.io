@@ -244,14 +244,14 @@
   </div>
 </div>
 
-<div id="vignette" style="position:fixed;inset:0;pointer-events:none;z-index:7;box-shadow:inset 0 0 160px 40px rgba(0,0,0,.55)"></div>
+<div id="vignette" style="position:fixed;inset:0;pointer-events:none;z-index:7;box-shadow:inset 0 0 180px 20px rgba(0,0,0,.34)"></div>
 <div id="mobileHint">这个训练场需要键盘和鼠标，请在电脑上打开。</div>
 
 <script type="importmap">
 {
   "imports": {
-    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
-    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+    "three": "./vendor/three/build/three.module.js",
+    "three/addons/": "./vendor/three/addons/"
   }
 }
 </script>
@@ -263,8 +263,11 @@ import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js'
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
 import { createWetGround } from './water.js';
 import { createHarborProps } from './structures.js';
+import { createYardProps } from './props.js';
+import { createAtmosphere, createFlareUniforms, FLARE_GLSL } from './atmosphere.js';
 
 /* =========================================================
    1. 常量与配置
@@ -297,76 +300,106 @@ renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 1.05;
+renderer.toneMappingExposure = 1.0;
 
 const scene = new THREE.Scene();
-scene.fog = new THREE.FogExp2(0xd0b394, 0.0075);
+scene.fog = new THREE.FogExp2(0xd3bda7, 0.0106);
 
 const pmrem = new THREE.PMREMGenerator(renderer);
 scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
 
-/* 渐变天空：用 canvas 生成，不加载任何外部贴图 */
-function makeSkyTexture() {
-  const c = document.createElement('canvas');
-  c.width = 8; c.height = 256;
-  const g = c.getContext('2d');
-  const grad = g.createLinearGradient(0, 0, 0, 256);
-  grad.addColorStop(0.0, '#54789c');
-  grad.addColorStop(0.36, '#8aa6bd');
-  grad.addColorStop(0.60, '#c9b193');
-  grad.addColorStop(0.78, '#ffca8a');
-  grad.addColorStop(1.0, '#a8724a');
-  g.fillStyle = grad;
-  g.fillRect(0, 0, 8, 256);
-  const tex = new THREE.CanvasTexture(c);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  return tex;
-}
-scene.background = makeSkyTexture();
+/* 天空由 atmosphere.js 的 skydome shader 绘制；背景色只作为兜底 */
+scene.background = new THREE.Color(0xd8b795);
 
-const camera = new THREE.PerspectiveCamera(76, window.innerWidth / window.innerHeight, 0.08, 220);
+const camera = new THREE.PerspectiveCamera(76, window.innerWidth / window.innerHeight, 0.08, 620);
 camera.rotation.order = 'YXZ';
 
 const composer = new EffectComposer(renderer);
 composer.addPass(new RenderPass(scene, camera));
-const bloom = new UnrealBloomPass(new THREE.Vector2(window.innerWidth / 2, window.innerHeight / 2), 0.6, 0.55, 1.2);
+const bloom = new UnrealBloomPass(new THREE.Vector2(window.innerWidth / 2, window.innerHeight / 2), 0.44, 0.46, 1.3);
 composer.addPass(bloom);
 
+const flareU = createFlareUniforms(THREE);
 const gradePass = new ShaderPass({
-  uniforms: { tDiffuse: { value: null }, time: { value: 0 } },
+  uniforms: {
+    tDiffuse: { value: null },
+    time: { value: 0 },
+    uSunScreen: flareU.uSunScreen,
+    uSunVis: flareU.uSunVis,
+    uAspect: flareU.uAspect,
+    uFlareStrength: flareU.uFlareStrength,
+    uStreak: flareU.uStreak,
+  },
   vertexShader: `varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }`,
   fragmentShader: `
     uniform sampler2D tDiffuse; uniform float time; varying vec2 vUv;
+    ${FLARE_GLSL}
+    vec3 godRays(vec2 uv) {
+      if (uSunVis <= 0.004) return vec3(0.0);
+      vec2 toSun = uSunScreen - uv;
+      float d = length(toSun * vec2(uAspect, 1.0));
+      vec3 acc = vec3(0.0);
+      for (int i = 0; i < 9; i++) {
+        float k = float(i) / 9.0;
+        vec2 suv = clamp(uv + toSun * k * 0.92, 0.001, 0.999);
+        vec3 sm = texture2D(tDiffuse, suv).rgb;
+        acc += max(sm - vec3(0.52), 0.0) * (1.0 - k) * (1.0 - k);
+      }
+      acc /= 9.0;
+      return acc * vec3(1.03, 0.94, 0.80) * 1.55 * uSunVis * exp(-d * 0.95);
+    }
+    vec3 filmic(vec3 x) {
+      // gentle S-curve, keeps golden hour from going milky
+      vec3 s = smoothstep(vec3(0.0), vec3(1.0), clamp(x, 0.0, 1.0));
+      return mix(x, s, 0.26);
+    }
     void main(){
       vec2 uv = vUv;
       vec2 d = uv - 0.5;
       float r2 = dot(d, d);
-      float ca = 0.0016 * r2;
+      float ca = 0.0022 * r2;
       vec3 col;
       col.r = texture2D(tDiffuse, uv + d * ca).r;
       col.g = texture2D(tDiffuse, uv).g;
       col.b = texture2D(tDiffuse, uv - d * ca).b;
-      float vig = smoothstep(0.95, 0.18, r2 * 1.7);
+
+      // filmic contrast + warm highlights / neutral-cool shadows (no teal push)
+      col = filmic(col * 1.045 + 0.012);
+      float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
+      col = mix(col, col * vec3(1.055, 1.005, 0.935), smoothstep(0.35, 1.0, luma) * 0.85);
+      col = mix(col, col * vec3(0.995, 1.0, 1.005), smoothstep(0.32, 0.0, luma) * 0.5);
+      col = pow(max(col, 0.0), vec3(1.035, 1.0, 0.975));
+
+      // lens flare sits under the grade so it inherits the same response
+      col += flareLayer(uv) * 0.55;
+      col += godRays(uv);
+
+      float vig = smoothstep(1.02, 0.20, r2 * 1.55);
       col *= vig;
       float grain = fract(sin(dot(uv * (1.0 + fract(time)), vec2(12.9898, 78.233))) * 43758.5453);
-      col += (grain - 0.5) * 0.028;
-      col = col * vec3(0.95, 0.99, 1.06);
+      col += (grain - 0.5) * 0.022;
       gl_FragColor = vec4(max(col, 0.0), 1.0);
     }`,
 });
 composer.addPass(gradePass);
+// ShaderPass deep-clones uniforms on construction; re-point the live flare objects
+gradePass.uniforms.uSunScreen = flareU.uSunScreen;
+gradePass.uniforms.uSunVis = flareU.uSunVis;
+gradePass.uniforms.uAspect = flareU.uAspect;
+gradePass.uniforms.uFlareStrength = flareU.uFlareStrength;
+gradePass.uniforms.uStreak = flareU.uStreak;
 composer.addPass(new OutputPass());
 
 /* =========================================================
    3. 灯光 · 材质 · 场景搭建
    ========================================================= */
-const hemi = new THREE.HemisphereLight(0xa9c4dc, 0x5a4c3c, 0.65);
-const amb = new THREE.AmbientLight(0x7b899a, 0.22);
+const hemi = new THREE.HemisphereLight(0xc8bda8, 0x5e4a35, 0.62);
+const amb = new THREE.AmbientLight(0x8d8474, 0.20);
 scene.add(amb);
 scene.add(hemi);
 
-const sun = new THREE.DirectionalLight(0xffc98a, 3.8);
-sun.position.set(-32, 10, -42);
+const sun = new THREE.DirectionalLight(0xffbe78, 3.0);
+sun.position.set(-30, 16, -40);
 sun.castShadow = true;
 sun.shadow.mapSize.set(1024, 1024);
 sun.shadow.camera.left = -30;
@@ -518,8 +551,25 @@ const floorRough = canvasTexture(512, (g, s) => {
 const wallTex = canvasTexture(512, concreteDraw(2), 3, 1);
 const metalTex = canvasTexture(256, metalDraw(3), 1, 1);
 
-// 瓦楞法线（程序化，无外部贴图）
-function corrugationNormal(size = 128, freq = 10, strength = 1.4) {
+// ---------------------------------------------------------------
+// 集装箱风化皮质感（全程序化 canvas，无外部贴图）
+// 参考：盐线（Saltline）港口集装箱 —— 褪色油漆、顶部/角件渗锈、
+// 掉漆露钢、底部积垢、磨损的白色喷码、竖向瓦楞与板缝。
+// ---------------------------------------------------------------
+function hexRgb(hex) {
+  const n = typeof hex === 'number' ? hex : parseInt(String(hex).replace('#', ''), 16);
+  return [n >> 16 & 255, n >> 8 & 255, n & 255];
+}
+function rgbCss(c, a = 1) { return `rgba(${c[0] | 0},${c[1] | 0},${c[2] | 0},${a})`; }
+function rgbMix(a, b, t) { return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]; }
+function rgbShift(c, d) { return [c[0] + d, c[1] + d, c[2] + d]; }
+function rgbSat(c, k) {
+  const l = c[0] * 0.299 + c[1] * 0.587 + c[2] * 0.114;
+  return [l + (c[0] - l) * k, l + (c[1] - l) * k, l + (c[2] - l) * k];
+}
+
+// 瓦楞法线：一个周期重复 periods 次，uv 不再额外 repeat
+function corrugationNormal(periods = 16, strength = 2.1, size = 512) {
   const c = document.createElement('canvas');
   c.width = c.height = size;
   const g = c.getContext('2d');
@@ -527,7 +577,7 @@ function corrugationNormal(size = 128, freq = 10, strength = 1.4) {
   for (let y = 0; y < size; y++) {
     for (let x = 0; x < size; x++) {
       const u = x / size;
-      const nx = -Math.cos(u * Math.PI * 2 * freq) * strength;
+      const nx = -Math.cos(u * Math.PI * 2 * periods) * strength;
       const nz = 1;
       const len = Math.hypot(nx, nz);
       const i = (y * size + x) * 4;
@@ -539,20 +589,274 @@ function corrugationNormal(size = 128, freq = 10, strength = 1.4) {
   }
   g.putImageData(img, 0, 0);
   const t = new THREE.CanvasTexture(c);
-  t.wrapS = t.wrapT = THREE.RepeatWrapping;
-  t.repeat.set(7, 1);
-  t.anisotropy = 4;
+  t.wrapS = t.wrapT = THREE.ClampToEdgeWrapping;
+  t.anisotropy = 8;
   return t;
 }
-const containerNormal = corrugationNormal(128, 9, 1.6);
+
+const STEEL_CHIP = [58, 54, 49];
+const RUST_DEEP = [92, 44, 22];
+const RUST_LIT = [150, 84, 44];
+
+/**
+ * 生成一张集装箱侧面皮质感。
+ * @param hex      底色（集装箱原漆）
+ * @param seed     随机种子
+ * @param periods  瓦楞周期数
+ * @param stencil  喷码前缀（4 位箱主代码）
+ * @param W,H      画布尺寸
+ */
+function makeContainerSkin({ hex, seed = 1, periods = 16, stencil = 'SLNU', W = 1024, H = 448 }) {
+  const cv = document.createElement('canvas'); cv.width = W; cv.height = H;
+  const g = cv.getContext('2d');
+  const rv = document.createElement('canvas'); rv.width = W >> 1; rv.height = H >> 1;
+  const rg = rv.getContext('2d');
+  const rnd = mulberry32(seed);
+
+  const base = rgbSat(rgbShift(hexRgb(hex), 6), 0.86);       // 褪色：降饱和、提一点明度
+  const dark = rgbShift(base, -34);
+  const lite = rgbMix(base, [255, 248, 236], 0.22);
+  const rust = rgbMix(RUST_DEEP, RUST_LIT, 0.45);
+
+  // 粗糙度底：油漆较光滑（~0.44）
+  rg.fillStyle = '#707070'; rg.fillRect(0, 0, W >> 1, H >> 1);
+  rg.setTransform(0.5, 0, 0, 0.5, 0, 0);
+
+  // 1) 底色 + 大尺度色差
+  g.fillStyle = rgbCss(base); g.fillRect(0, 0, W, H);
+  for (let i = 0; i < 90; i++) {
+    const x = rnd() * W, y = rnd() * H, r = 30 + rnd() * 220;
+    const grd = g.createRadialGradient(x, y, 0, x, y, r);
+    const c = rnd() > 0.5 ? lite : dark;
+    grd.addColorStop(0, rgbCss(c, 0.05 + rnd() * 0.06));
+    grd.addColorStop(1, rgbCss(c, 0));
+    g.fillStyle = grd; g.fillRect(x - r, y - r, r * 2, r * 2);
+  }
+  // 顶部日晒褪色、底部积灰
+  let vg = g.createLinearGradient(0, 0, 0, H);
+  vg.addColorStop(0, 'rgba(255,250,238,0.10)');
+  vg.addColorStop(0.35, 'rgba(255,250,238,0.02)');
+  vg.addColorStop(0.62, 'rgba(0,0,0,0)');
+  vg.addColorStop(1, 'rgba(26,22,18,0.34)');
+  g.fillStyle = vg; g.fillRect(0, 0, W, H);
+
+  // 2) 瓦楞明暗（与法线同周期，槽底压暗）
+  const pw = W / periods;
+  for (let i = 0; i < periods; i++) {
+    const x0 = i * pw;
+    const lg = g.createLinearGradient(x0, 0, x0 + pw, 0);
+    lg.addColorStop(0.00, 'rgba(0,0,0,0.34)');
+    lg.addColorStop(0.13, 'rgba(0,0,0,0.12)');
+    lg.addColorStop(0.30, 'rgba(255,255,255,0.05)');
+    lg.addColorStop(0.46, 'rgba(255,255,255,0.085)');
+    lg.addColorStop(0.60, 'rgba(255,255,255,0.02)');
+    lg.addColorStop(0.82, 'rgba(0,0,0,0.16)');
+    lg.addColorStop(1.00, 'rgba(0,0,0,0.36)');
+    g.fillStyle = lg; g.fillRect(x0, 0, pw + 1, H);
+    if (i % 4 === 0) { g.fillStyle = 'rgba(12,10,8,0.30)'; g.fillRect(x0 - 1, 0, 2, H); }
+  }
+
+  // 3) 雨痕：竖向淡色水渍（整高、很淡）
+  for (let i = 0; i < 26; i++) {
+    const x = rnd() * W, w = 2 + rnd() * 9;
+    const a = 0.03 + rnd() * 0.05;
+    const grd = g.createLinearGradient(x, 0, x + w, 0);
+    grd.addColorStop(0, 'rgba(0,0,0,0)');
+    grd.addColorStop(0.5, `rgba(30,26,22,${a})`);
+    grd.addColorStop(1, 'rgba(0,0,0,0)');
+    g.fillStyle = grd; g.fillRect(x, rnd() * H * 0.3, w, H);
+  }
+
+  // 4) 严重锈痕：从顶沿、角件、锁杆处往下渗
+  const paintRust = (x, y0, len, wid, strength = 1) => {
+    // 起点锈斑
+    const rb = g.createRadialGradient(x, y0, 0, x, y0, wid * 2.6);
+    rb.addColorStop(0, rgbCss(rust, 0.55 * strength));
+    rb.addColorStop(0.55, rgbCss(rust, 0.22 * strength));
+    rb.addColorStop(1, rgbCss(rust, 0));
+    g.fillStyle = rb; g.fillRect(x - wid * 3, y0 - wid * 3, wid * 6, wid * 6);
+    const rr = rg.createRadialGradient(x, y0, 0, x, y0, wid * 2.6);
+    rr.addColorStop(0, 'rgba(225,225,225,0.9)');
+    rr.addColorStop(1, 'rgba(225,225,225,0)');
+    rg.fillStyle = rr; rg.fillRect(x - wid * 3, y0 - wid * 3, wid * 6, wid * 6);
+    // 下淌的锈条
+    const n = 6 + (rnd() * 7 | 0);
+    for (let i = 0; i < n; i++) {
+      const sx = x + (rnd() - 0.5) * wid * 1.8;
+      const hh = len * (0.25 + rnd() * 0.9);
+      const ww = 0.7 + rnd() * 2.6;
+      const gr = g.createLinearGradient(0, y0, 0, y0 + hh);
+      gr.addColorStop(0, rgbCss(rust, (0.10 + rnd() * 0.26) * strength));
+      gr.addColorStop(0.6, rgbCss(rgbShift(rust, -18), (0.05 + rnd() * 0.14) * strength));
+      gr.addColorStop(1, rgbCss(rgbShift(rust, -26), 0));
+      g.fillStyle = gr; g.fillRect(sx, y0, ww, hh);
+      const rgr = rg.createLinearGradient(0, y0, 0, y0 + hh);
+      rgr.addColorStop(0, 'rgba(235,235,235,0.65)');
+      rgr.addColorStop(1, 'rgba(235,235,235,0)');
+      rg.fillStyle = rgr; rg.fillRect(sx, y0, ww, hh);
+    }
+    // 条末的锈点
+    for (let i = 0; i < 10; i++) {
+      const px = x + (rnd() - 0.5) * wid * 2.4;
+      const py = y0 + rnd() * len;
+      g.fillStyle = rgbCss(rust, 0.10 + rnd() * 0.3);
+      g.beginPath(); g.arc(px, py, 0.8 + rnd() * 2.6, 0, Math.PI * 2); g.fill();
+    }
+  };
+  // 顶沿：整条弱锈 + 稀疏强锈
+  for (let i = 0; i < 22; i++) {
+    const x = rnd() * W;
+    paintRust(x, 2 + rnd() * 8, 60 + rnd() * 200, 2 + rnd() * 7, 0.55 + rnd() * 0.6);
+  }
+  // 角件位置（四角）强锈
+  for (const cx of [W * 0.012, W * 0.988]) {
+    for (const cy of [H * 0.03, H * 0.96]) {
+      paintRust(cx, cy, 90 + rnd() * 160, 5 + rnd() * 6, 1.05);
+    }
+  }
+  // 板缝中段渗锈
+  for (let i = 0; i < 14; i++) {
+    const x = (1 + (rnd() * (periods - 2) | 0)) * pw;
+    paintRust(x, H * (0.1 + rnd() * 0.5), 40 + rnd() * 120, 1.6 + rnd() * 4, 0.5 + rnd() * 0.5);
+  }
+
+  // 5) 掉漆露钢
+  const chip = (cx, cy, r) => {
+    g.beginPath();
+    const N = 5 + (rnd() * 5 | 0);
+    for (let i = 0; i < N; i++) {
+      const a = (i / N) * Math.PI * 2;
+      const rr = r * (0.45 + rnd() * 0.85);
+      const px = cx + Math.cos(a) * rr, py = cy + Math.sin(a) * rr * 0.8;
+      i ? g.lineTo(px, py) : g.moveTo(px, py);
+    }
+    g.closePath();
+    g.fillStyle = rgbCss(rgbShift(STEEL_CHIP, -12 + rnd() * 26), 0.92);
+    g.fill();
+    g.strokeStyle = 'rgba(196,186,170,0.30)'; g.lineWidth = 0.8; g.stroke();
+    rg.fillStyle = 'rgba(190,190,190,0.85)'; rg.beginPath(); rg.arc(cx, cy, r, 0, Math.PI * 2); rg.fill();
+  };
+  for (let i = 0; i < 46; i++) {
+    const edge = rnd() > 0.55;
+    const cx = edge ? (rnd() > 0.5 ? rnd() * W * 0.12 : W - rnd() * W * 0.12) : rnd() * W;
+    const cy = edge ? rnd() * H : (rnd() > 0.6 ? rnd() * H * 0.2 : H - rnd() * H * 0.22);
+    chip(cx, cy, 1.5 + rnd() * 7);
+  }
+  // 锁杆/把手附近的锈圈
+  for (let i = 0; i < 7; i++) {
+    const cx = W * (0.78 + rnd() * 0.2), cy = H * (0.2 + rnd() * 0.6);
+    g.strokeStyle = rgbCss(rust, 0.25 + rnd() * 0.2); g.lineWidth = 1 + rnd() * 2;
+    g.beginPath(); g.arc(cx, cy, 3 + rnd() * 7, 0, Math.PI * 2); g.stroke();
+  }
+
+  // 6) 喷码（磨损、半透明白漆）
+  const sc = document.createElement('canvas'); sc.width = W; sc.height = H;
+  const sg = sc.getContext('2d');
+  const code = `${stencil} ${100000 + (rnd() * 899999 | 0)} ${rnd() * 9 | 0}`;
+  const px = Math.round(H * 0.105);
+  sg.fillStyle = 'rgba(238,236,226,0.78)';
+  sg.textBaseline = 'middle';
+  sg.font = `bold ${px}px "Helvetica Neue", Arial, sans-serif`;
+  if ('letterSpacing' in sg) sg.letterSpacing = `${Math.round(px * 0.10)}px`;
+  sg.fillText(code, W * 0.075, H * 0.40);
+  sg.font = `bold ${Math.round(px * 0.5)}px "Helvetica Neue", Arial, sans-serif`;
+  if ('letterSpacing' in sg) sg.letterSpacing = `${Math.round(px * 0.05)}px`;
+  sg.fillText('22G1', W * 0.80, H * 0.30);
+  sg.font = `bold ${Math.round(px * 0.34)}px "Helvetica Neue", Arial, sans-serif`;
+  sg.fillText('MAX.GR 30,480 KG', W * 0.60, H * 0.545);
+  sg.fillText('TARE  2,230 KG', W * 0.635, H * 0.63);
+  // 箱主标志块
+  sg.globalAlpha = 0.8;
+  sg.fillStyle = 'rgba(238,236,226,0.72)';
+  sg.fillRect(W * 0.075, H * 0.575, px * 0.95, px * 0.6);
+  sg.globalAlpha = 1;
+  sg.fillStyle = 'rgba(0,0,0,0.55)';
+  sg.font = `bold ${Math.round(px * 0.52)}px "Helvetica Neue", Arial, sans-serif`;
+  sg.fillText(stencil[0], W * 0.083, H * 0.578 + px * 0.3);
+  // 磨损：擦掉一部分漆
+  sg.globalCompositeOperation = 'destination-out';
+  for (let i = 0; i < 2600; i++) {
+    const x = rnd() * W, y = rnd() * H;
+    sg.globalAlpha = 0.25 + rnd() * 0.75;
+    sg.beginPath(); sg.arc(x, y, 0.5 + rnd() * 2.4, 0, Math.PI * 2); sg.fill();
+  }
+  for (let i = 0; i < 90; i++) {
+    sg.globalAlpha = 0.5 + rnd() * 0.5;
+    sg.fillRect(rnd() * W, rnd() * H, 2 + rnd() * 26, 1 + rnd() * 2);
+  }
+  sg.globalCompositeOperation = 'source-over';
+  sg.globalAlpha = 1;
+  g.globalAlpha = 0.85;
+  g.drawImage(sc, 0, 0);
+  g.globalAlpha = 1;
+
+  // 7) 底部积垢 + 泥点（最后压，盖住喷码下缘）
+  vg = g.createLinearGradient(0, H * 0.68, 0, H);
+  vg.addColorStop(0, 'rgba(32,28,22,0)');
+  vg.addColorStop(0.65, 'rgba(32,28,22,0.30)');
+  vg.addColorStop(1, 'rgba(24,20,16,0.62)');
+  g.fillStyle = vg; g.fillRect(0, H * 0.68, W, H * 0.32);
+  const rgr2 = rg.createLinearGradient(0, H * 0.68, 0, H);
+  rgr2.addColorStop(0, 'rgba(150,150,150,0)');
+  rgr2.addColorStop(1, 'rgba(160,160,160,0.5)');
+  rg.fillStyle = rgr2; rg.fillRect(0, H * 0.68, W, H * 0.32);
+  for (let i = 0; i < 420; i++) {
+    const x = rnd() * W, y = H * (0.72 + rnd() * 0.28);
+    const rr = 0.6 + rnd() * 5;
+    g.fillStyle = `rgba(${26 + rnd() * 24 | 0},${22 + rnd() * 20 | 0},${18 + rnd() * 16 | 0},${0.10 + rnd() * 0.35})`;
+    g.beginPath(); g.arc(x, y, rr, 0, Math.PI * 2); g.fill();
+  }
+  // 底部横向泥浆条（溅起高度不一）
+  for (let i = 0; i < 30; i++) {
+    const x = rnd() * W, w = 8 + rnd() * 70, hh = 4 + rnd() * 26;
+    g.fillStyle = `rgba(46,38,30,${0.05 + rnd() * 0.12})`;
+    g.beginPath(); g.ellipse(x, H - hh * 0.3, w, hh, 0, 0, Math.PI * 2); g.fill();
+  }
+
+  rg.setTransform(1, 0, 0, 1, 0, 0);
+  const map = new THREE.CanvasTexture(cv);
+  map.colorSpace = THREE.SRGBColorSpace;
+  map.anisotropy = 8;
+  const rough = new THREE.CanvasTexture(rv);
+  rough.anisotropy = 4;
+  const normal = corrugationNormal(periods, 2.1, 512);
+  return { map, rough, normal };
+}
+
+function containerMaterial(skin, { roughness = 1.0, metalness = 0.42, env = 0.50, normalScale = 1.0 } = {}) {
+  return new THREE.MeshStandardMaterial({
+    map: skin.map,
+    roughnessMap: skin.rough,
+    normalMap: skin.normal,
+    normalScale: new THREE.Vector2(normalScale, normalScale),
+    roughness: roughness,
+    metalness: metalness,
+    envMapIntensity: env,
+  });
+}
+
+// 集装箱配色（已褪色的旧漆）：锈红 / 海军蓝 / 墨绿 / 灰 / 土黄 / 灰蓝
+const containerSkins = [
+  makeContainerSkin({ hex: 0x8c4636, seed: 7101, periods: 16, stencil: 'SLNU' }),
+  makeContainerSkin({ hex: 0x35506b, seed: 7102, periods: 16, stencil: 'MSCU' }),
+  makeContainerSkin({ hex: 0x45543f, seed: 7103, periods: 16, stencil: 'TGHU' }),
+  makeContainerSkin({ hex: 0x5e646c, seed: 7104, periods: 16, stencil: 'CAIU' }),
+  makeContainerSkin({ hex: 0x8a6a38, seed: 7105, periods: 16, stencil: 'OOLU' }),
+  makeContainerSkin({ hex: 0x6f7c7e, seed: 7106, periods: 16, stencil: 'HLXU' }),
+];
+const crateSkins = [
+  makeContainerSkin({ hex: 0x8c8455, seed: 7201, periods: 5, stencil: 'SUDU', W: 512, H: 256 }),
+  makeContainerSkin({ hex: 0x8a6240, seed: 7202, periods: 5, stencil: 'TLLU', W: 512, H: 256 }),
+  makeContainerSkin({ hex: 0x7c8896, seed: 7203, periods: 5, stencil: 'GESU', W: 512, H: 256 }),
+];
 
 const MAT = {
-  floor:  new THREE.MeshStandardMaterial({ map: floorTex, roughnessMap: floorRough, color: 0x46515e, roughness: 0.45, metalness: 0.5, envMapIntensity: 1.1 }),
+  floor:  new THREE.MeshStandardMaterial({ map: floorTex, roughnessMap: floorRough, color: 0x46515e, roughness: 0.45, metalness: 0.5, envMapIntensity: 0.6 }),
   grid:   new THREE.MeshStandardMaterial({ color: 0x2a1a4d, roughness: 1 }),
   wall:   new THREE.MeshStandardMaterial({ map: wallTex, color: 0xd9dde2, roughness: 0.9, metalness: 0.05, envMapIntensity: 0.3 }),
-  crateA: new THREE.MeshStandardMaterial({ map: metalTex, color: 0xb2b478, roughness: 0.72, metalness: 0.18, envMapIntensity: 0.45 }),
-  crateB: new THREE.MeshStandardMaterial({ map: metalTex, color: 0xb08a5c, roughness: 0.7, metalness: 0.2, envMapIntensity: 0.45 }),
-  crateC: new THREE.MeshStandardMaterial({ map: metalTex, color: 0x9aa6b6, roughness: 0.62, metalness: 0.3, envMapIntensity: 0.6 }),
+  crateA: containerMaterial(crateSkins[0], { metalness: 0.3, env: 0.5, normalScale: 0.8 }),
+  crateB: containerMaterial(crateSkins[1], { metalness: 0.3, env: 0.5, normalScale: 0.8 }),
+  crateC: containerMaterial(crateSkins[2], { metalness: 0.34, env: 0.6, normalScale: 0.8 }),
   enemy:  new THREE.MeshStandardMaterial({ color: 0x4d5538, roughness: 0.85, metalness: 0.08, emissive: 0x11150a, emissiveIntensity: 0.3 }),
   enemyHead: new THREE.MeshStandardMaterial({ color: 0x2f3329, roughness: 0.7, metalness: 0.15, emissive: 0x5a1a1a, emissiveIntensity: 0.25 }),
   gun:    new THREE.MeshStandardMaterial({ color: 0x44527d, roughness: 0.34, metalness: 0.55, flatShading: true, emissive: 0x1b2440, emissiveIntensity: 0.9 }),
@@ -607,12 +911,12 @@ for (let i = 0; i < RAIN_COUNT; i++) {
   const y = Math.random() * 26;
   const z = (Math.random() - 0.5) * 56;
   rainPos[i * 6 + 0] = x; rainPos[i * 6 + 1] = y; rainPos[i * 6 + 2] = z;
-  rainPos[i * 6 + 3] = x; rainPos[i * 6 + 4] = y - 0.55; rainPos[i * 6 + 5] = z;
+  rainPos[i * 6 + 3] = x; rainPos[i * 6 + 4] = y - 0.42; rainPos[i * 6 + 5] = z;
   rainSpeed[i] = 16 + Math.random() * 10;
 }
 rainGeo.setAttribute('position', new THREE.BufferAttribute(rainPos, 3));
 const rain = new THREE.LineSegments(rainGeo, new THREE.LineBasicMaterial({
-  color: 0xa8c8ff, transparent: true, opacity: 0.26, depthWrite: false,
+  color: 0xcbbb9f, transparent: true, opacity: 0.15, depthWrite: false,
 }));
 rain.frustumCulled = false;
 scene.add(rain);
@@ -637,21 +941,7 @@ const craneColliders = harborProps.colliders
     minZ: c.min[2] - 8, maxZ: c.max[2] - 8,
   }));
 
-/* 太阳眩光 */
-const sunGlowTex = canvasTexture(256, (g, s) => {
-  const grd = g.createRadialGradient(s / 2, s / 2, 0, s / 2, s / 2, s / 2);
-  grd.addColorStop(0, 'rgba(255,245,220,1)');
-  grd.addColorStop(0.25, 'rgba(255,220,160,.55)');
-  grd.addColorStop(0.6, 'rgba(255,190,120,.15)');
-  grd.addColorStop(1, 'rgba(255,180,100,0)');
-  g.fillStyle = grd; g.fillRect(0, 0, s, s);
-});
-const sunGlow = new THREE.Sprite(new THREE.SpriteMaterial({
-  map: sunGlowTex, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
-}));
-sunGlow.scale.set(70, 70, 1);
-sunGlow.position.set(-120, 46, -150);
-scene.add(sunGlow);
+/* 太阳/空气感由 atmosphere.js 接管（天空穹顶、体积光、尘埃、远山、眩光） */
 
 /* 湿地面（模块） */
 const wet = createWetGround({ THREE, scene, size: CFG.arena * 2 + 12, base: false });
@@ -683,13 +973,46 @@ function addBox(w, h, d, x, y, z, mat, collide = true, rotY = 0) {
 /* 四周围墙：集装箱堆场 */
 const A = CFG.arena;
 const containerMats = [
-  new THREE.MeshStandardMaterial({ map: metalTex, normalMap: containerNormal, normalScale: new THREE.Vector2(0.9, 0.25), color: 0x7a3a34, roughness: 0.62, metalness: 0.45, envMapIntensity: 0.7 }),
-  new THREE.MeshStandardMaterial({ map: metalTex, normalMap: containerNormal, normalScale: new THREE.Vector2(0.9, 0.25), color: 0x2f4a63, roughness: 0.62, metalness: 0.45, envMapIntensity: 0.7 }),
-  new THREE.MeshStandardMaterial({ map: metalTex, normalMap: containerNormal, normalScale: new THREE.Vector2(0.9, 0.25), color: 0x3d4d3a, roughness: 0.66, metalness: 0.4, envMapIntensity: 0.6 }),
-  new THREE.MeshStandardMaterial({ map: metalTex, normalMap: containerNormal, normalScale: new THREE.Vector2(0.9, 0.25), color: 0x585f68, roughness: 0.58, metalness: 0.5, envMapIntensity: 0.8 }),
+  containerMaterial(containerSkins[0], { metalness: 0.3, env: 0.52 }),
+  containerMaterial(containerSkins[1], { metalness: 0.32, env: 0.56 }),
+  containerMaterial(containerSkins[2], { metalness: 0.28, env: 0.48 }),
+  containerMaterial(containerSkins[3], { metalness: 0.36, env: 0.6 }),
+  containerMaterial(containerSkins[4], { metalness: 0.26, env: 0.65 }),
+  containerMaterial(containerSkins[5], { metalness: 0.34, env: 0.8 }),
 ];
 
 const boxGeo = new THREE.BoxGeometry(1, 1, 1);
+const cylGeo = new THREE.CylinderGeometry(1, 1, 1, 10);
+const detailMat = new THREE.MeshStandardMaterial({
+  map: metalTex, color: 0x8a8177, roughness: 0.74, metalness: 0.5, envMapIntensity: 0.55,
+});
+const detailRust = new THREE.MeshStandardMaterial({
+  color: 0x6b4a34, roughness: 0.92, metalness: 0.15, envMapIntensity: 0.35,
+});
+
+/* 所有集装箱的角件/门件合并进少量 InstancedMesh，控制 draw call */
+const UP_AXIS = new THREE.Vector3(0, 1, 0);
+const detailBuckets = new Map();
+const _dDummy = new THREE.Object3D();
+const _dQy = new THREE.Quaternion();
+const _dQl = new THREE.Quaternion();
+const _dE = new THREE.Euler();
+const _dV = new THREE.Vector3();
+
+function addDetail(key, geo, mat, cx, cy, cz, rotY, lx, ly, lz, sx, sy, sz, rx = 0, rz = 0) {
+  let b = detailBuckets.get(key);
+  if (!b) { b = { geo, mat, mats: [] }; detailBuckets.set(key, b); }
+  _dQy.setFromAxisAngle(UP_AXIS, rotY);
+  _dE.set(rx, 0, rz);
+  _dQl.setFromEuler(_dE).premultiply(_dQy);
+  _dV.set(lx, ly, lz).applyAxisAngle(UP_AXIS, rotY);
+  _dDummy.position.set(cx + _dV.x, cy + _dV.y, cz + _dV.z);
+  _dDummy.quaternion.copy(_dQl);
+  _dDummy.scale.set(sx, sy, sz);
+  _dDummy.updateMatrix();
+  b.mats.push(_dDummy.matrix.clone());
+}
+
 function container(x, y, z, w, h, d, matIdx, rotY = 0) {
   const m = new THREE.Mesh(boxGeo, containerMats[((matIdx % containerMats.length) + containerMats.length) % containerMats.length]);
   m.scale.set(w, h, d);
@@ -698,6 +1021,57 @@ function container(x, y, z, w, h, d, matIdx, rotY = 0) {
   m.castShadow = true;
   m.receiveShadow = true;
   scene.add(m);
+
+  const baseY = y;
+  // 8 个角件
+  for (const sx of [-1, 1]) {
+    for (const sz of [-1, 1]) {
+      for (const sy of [0, 1]) {
+        addDetail('cast', boxGeo, detailMat, x, baseY, z, rotY,
+          sx * (w / 2 - 0.13), sy ? h - 0.13 : 0.13, sz * (d / 2 - 0.12),
+          0.34, 0.25, 0.30);
+      }
+    }
+  }
+  // 四根角柱
+  for (const sx of [-1, 1]) {
+    for (const sz of [-1, 1]) {
+      addDetail('post', boxGeo, detailMat, x, baseY, z, rotY,
+        sx * (w / 2 - 0.075), h / 2, sz * (d / 2 - 0.07),
+        0.16, h - 0.42, 0.15);
+    }
+  }
+  // 上下横梁（顶梁是轮廓上最显眼的一条）
+  addDetail('rail', boxGeo, detailMat, x, baseY, z, rotY, 0, h - 0.075, 0, w + 0.06, 0.15, d + 0.06);
+  addDetail('rail', boxGeo, detailMat, x, baseY, z, rotY, 0, 0.075, 0, w + 0.06, 0.15, d + 0.06);
+
+  // 门端（本地 +X）：双门扇 + 4 根锁杆 + 把手 + 中缝
+  const dx = w / 2 + 0.015;
+  for (const sz of [-1, 1]) {
+    addDetail('door', boxGeo, detailMat, x, baseY, z, rotY,
+      dx, h / 2, sz * d / 4, 0.06, h - 0.46, d / 2 - 0.16);
+  }
+  addDetail('door', boxGeo, detailMat, x, baseY, z, rotY, dx + 0.02, h / 2, 0, 0.05, h - 0.5, 0.035);
+  for (const zz of [-d / 2 + 0.18, -d / 4 + 0.1, d / 4 - 0.1, d / 2 - 0.18]) {
+    addDetail('lock', cylGeo, detailMat, x, baseY, z, rotY, dx + 0.075, h / 2, zz, 0.027, h - 0.56, 0.027);
+  }
+  for (const zz of [-d / 4, d / 4]) {
+    addDetail('handle', cylGeo, detailMat, x, baseY, z, rotY, dx + 0.115, h * 0.6, zz, 0.032, 0.36, 0.032, 0, Math.PI / 2);
+    addDetail('handle', boxGeo, detailMat, x, baseY, z, rotY, dx + 0.115, h * 0.6 - 0.1, zz + 0.18, 0.03, 0.2, 0.03);
+  }
+}
+
+function flushContainerDetails() {
+  for (const b of detailBuckets.values()) {
+    const im = new THREE.InstancedMesh(b.geo, b.mat, b.mats.length);
+    for (let i = 0; i < b.mats.length; i++) im.setMatrixAt(i, b.mats[i]);
+    im.instanceMatrix.needsUpdate = true;
+    im.castShadow = true;
+    im.receiveShadow = true;
+    im.frustumCulled = false;
+    im.computeBoundingSphere?.();
+    scene.add(im);
+  }
 }
 
 // 每边两排、两层，错位堆叠
@@ -712,6 +1086,7 @@ for (let i = -3; i <= 3; i++) {
   container(side, 0, off, 2.5, 2.6, 6, i + 3, Math.PI / 2);
   container(side, 2.6, off + 1.2, 2.5, 2.6, 6, i + 2, Math.PI / 2);
 }
+flushContainerDetails();
 // 围挡碰撞（看不见的墙）
 colliders.push(
   { minX: -A - 5, maxX: A + 5, minY: 0, maxY: 8, minZ: -A - 4.5, maxZ: -A - 1.5 },
@@ -719,6 +1094,9 @@ colliders.push(
   { minX: -A - 4.5, maxX: -A - 1.5, minY: 0, maxY: 8, minZ: -A - 5, maxZ: A + 5 },
   { minX: A + 1.5, maxX: A + 4.5, minY: 0, maxY: 8, minZ: -A - 5, maxZ: A + 5 }
 );
+
+const yardProps = createYardProps({ THREE, scene });
+colliders.push(...yardProps.colliders);
 
 /* 港口道具：吊机、货轮 */
 function crane(x, z, rot) {
@@ -880,49 +1258,1049 @@ addRelay(-12, -6);
 addRelay(12, -4);
 addRelay(0, 13);
 
-/* 玩家武器模型（挂在相机上） */
-const gunGroup = new THREE.Group();
-const viewModel = new THREE.Group();
-viewModel.scale.setScalar(0.5);
-const gunMetal = new THREE.MeshStandardMaterial({ color: 0x24272b, roughness: 0.42, metalness: 0.78 });
-const gunTan = new THREE.MeshStandardMaterial({ color: 0x6d6552, roughness: 0.8, metalness: 0.12 });
-const gunDark = new THREE.MeshStandardMaterial({ color: 0x17191c, roughness: 0.55, metalness: 0.6 });
-
-const receiver = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.13, 0.50), gunMetal);
-receiver.position.set(0.18, -0.20, -0.62);
-const handguard = new THREE.Mesh(new THREE.BoxGeometry(0.075, 0.085, 0.34), gunTan);
-handguard.position.set(0.18, -0.185, -1.02);
-const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.018, 0.42, 10), gunDark);
-barrel.rotation.x = Math.PI / 2;
-barrel.position.set(0.18, -0.18, -1.34);
-const brake = new THREE.Mesh(new THREE.CylinderGeometry(0.028, 0.028, 0.09, 10), gunDark);
-brake.rotation.x = Math.PI / 2;
-brake.position.set(0.18, -0.18, -1.58);
-const mag = new THREE.Mesh(new THREE.BoxGeometry(0.055, 0.19, 0.10), gunDark);
-mag.position.set(0.18, -0.35, -0.60);
-mag.rotation.x = 0.16;
-const stock = new THREE.Mesh(new THREE.BoxGeometry(0.055, 0.095, 0.24), gunTan);
-stock.position.set(0.18, -0.19, -0.30);
-const grip = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.15, 0.07), gunDark);
-grip.position.set(0.18, -0.30, -0.44);
-grip.rotation.x = 0.32;
-const sightBase = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.03, 0.13), gunDark);
-sightBase.position.set(0.18, -0.125, -0.66);
-const sightRing = new THREE.Mesh(new THREE.TorusGeometry(0.032, 0.008, 8, 16), gunDark);
-sightRing.rotation.y = Math.PI / 2;
-sightRing.position.set(0.18, -0.09, -0.72);
-/* 红点镜片 */
-const lens = new THREE.Mesh(
-  new THREE.CircleGeometry(0.028, 16),
-  new THREE.MeshBasicMaterial({ color: 0x66e0ff, transparent: true, opacity: 0.55, side: THREE.DoubleSide })
-);
-lens.position.set(0.18, -0.09, -0.715);
-lens.rotation.y = Math.PI / 2;
-
-viewModel.add(receiver, handguard, barrel, brake, mag, stock, grip, sightBase, sightRing, lens);
-gunGroup.add(viewModel);
+/* 玩家武器视模型（第一人称手与枪） */
+/* =========================================================
+   3.5 第一人称视模型：手套、袖口、枪械细节
+   —— 全部程序化几何，不加载任何外部模型
+   ========================================================= */
+const gunGroup = new THREE.Group();   // 动画载具：摆动 / 后坐 / 开镜 / 换弹
 camera.add(gunGroup);
 scene.add(camera);
+
+/* ---------- 程序化帆布/皮革贴图 ---------- */
+function makeFabricTexture(kind) {
+  const S = 256;
+  const cv = document.createElement('canvas');
+  cv.width = cv.height = S;
+  const g = cv.getContext('2d');
+  g.fillStyle = '#808080';
+  g.fillRect(0, 0, S, S);
+
+  // 织物颗粒
+  for (let i = 0; i < 12000; i++) {
+    const v = 96 + Math.random() * 96;
+    g.fillStyle = `rgba(${v | 0},${v | 0},${v | 0},0.42)`;
+    g.fillRect(Math.random() * S, Math.random() * S, 1 + Math.random() * 1.6, 1);
+  }
+  // 编织斜纹
+  g.lineWidth = 1;
+  g.strokeStyle = 'rgba(64,64,64,0.30)';
+  for (let i = -S; i < S * 2; i += 5) {
+    g.beginPath(); g.moveTo(i, 0); g.lineTo(i + S, S); g.stroke();
+  }
+  g.strokeStyle = 'rgba(178,178,178,0.22)';
+  for (let i = -S; i < S * 2; i += 5) {
+    g.beginPath(); g.moveTo(i, S); g.lineTo(i + S, 0); g.stroke();
+  }
+  // 缝线（虚线）
+  g.setLineDash([7, 6]);
+  g.lineWidth = 2.4;
+  g.strokeStyle = 'rgba(226,226,226,0.5)';
+  if (kind === 'glove') {
+    for (let i = 0; i < 3; i++) {
+      const y = 52 + i * 76;
+      g.beginPath(); g.moveTo(8, y); g.lineTo(S - 8, y + 5); g.stroke();
+    }
+  } else {
+    for (let i = 0; i < 4; i++) {
+      const y = 34 + i * 62;
+      g.beginPath(); g.moveTo(6, y); g.lineTo(S - 6, y); g.stroke();
+    }
+  }
+  const tex = new THREE.CanvasTexture(cv);
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(kind === 'glove' ? 3 : 2, kind === 'glove' ? 3 : 4);
+  tex.anisotropy = 4;
+  return tex;
+}
+
+const TEX_GLOVE = makeFabricTexture('glove');
+const TEX_SLEEVE = makeFabricTexture('sleeve');
+
+/* ---------- 材质 ---------- */
+const MAT_GLOVE = new THREE.MeshStandardMaterial({
+  color: 0x2b2e33, roughness: 0.94, metalness: 0.03,
+  bumpMap: TEX_GLOVE, bumpScale: 0.0016, roughnessMap: TEX_GLOVE, envMapIntensity: 0.5,
+});
+const MAT_GLOVE_DARK = new THREE.MeshStandardMaterial({
+  color: 0x1f2125, roughness: 0.98, metalness: 0.02,
+  bumpMap: TEX_GLOVE, bumpScale: 0.0022, envMapIntensity: 0.4,
+});
+const MAT_GLOVE_PAD = new THREE.MeshStandardMaterial({
+  color: 0x383b41, roughness: 0.86, metalness: 0.05,
+  bumpMap: TEX_GLOVE, bumpScale: 0.0012, envMapIntensity: 0.7,
+});
+const MAT_STITCH = new THREE.MeshStandardMaterial({ color: 0x8d9096, roughness: 0.72, metalness: 0.06 });
+const MAT_SLEEVE = new THREE.MeshStandardMaterial({
+  color: 0x423e2d, roughness: 0.97, metalness: 0.0,
+  bumpMap: TEX_SLEEVE, bumpScale: 0.003, roughnessMap: TEX_SLEEVE, envMapIntensity: 0.35,
+});
+const MAT_SLEEVE2 = new THREE.MeshStandardMaterial({
+  color: 0x4a4738, roughness: 0.98, metalness: 0.0,
+  bumpMap: TEX_SLEEVE, bumpScale: 0.003, envMapIntensity: 0.3,
+});
+const MAT_CUFF = new THREE.MeshStandardMaterial({ color: 0x2a2c2e, roughness: 0.88, metalness: 0.05 });
+const MAT_STRAP = new THREE.MeshStandardMaterial({ color: 0x1b1d20, roughness: 0.7, metalness: 0.18 });
+
+const MAT_STEEL = new THREE.MeshStandardMaterial({ color: 0x3c4148, roughness: 0.46, metalness: 0.55, envMapIntensity: 1.0, bumpMap: TEX_GLOVE, bumpScale: 0.0009 });
+const MAT_STEEL_DK = new THREE.MeshStandardMaterial({ color: 0x30343a, roughness: 0.50, metalness: 0.55, envMapIntensity: 0.9, bumpMap: TEX_GLOVE, bumpScale: 0.0009 });
+const MAT_POLY = new THREE.MeshStandardMaterial({ color: 0x2c2f34, roughness: 0.68, metalness: 0.08 });
+const MAT_POLY2 = new THREE.MeshStandardMaterial({ color: 0x1e2024, roughness: 0.86, metalness: 0.04 });
+const MAT_FDE = new THREE.MeshStandardMaterial({ color: 0x4f4636, roughness: 0.92, metalness: 0.03, bumpMap: TEX_GLOVE, bumpScale: 0.0014 });
+const MAT_OD = new THREE.MeshStandardMaterial({ color: 0x4b5340, roughness: 0.9, metalness: 0.03 });
+const MAT_BRASS = new THREE.MeshStandardMaterial({ color: 0xb99048, roughness: 0.35, metalness: 0.85 });
+const MAT_VENT = new THREE.MeshStandardMaterial({ color: 0x0b0c0e, roughness: 0.95, metalness: 0.0 });
+
+/* 红点镜片：径向渐变 + 反光条 */
+function makeLensTexture() {
+  const S = 128;
+  const cv = document.createElement('canvas');
+  cv.width = cv.height = S;
+  const g = cv.getContext('2d');
+  const grd = g.createRadialGradient(S * 0.62, S * 0.34, 4, S * 0.5, S * 0.5, S * 0.52);
+  grd.addColorStop(0, 'rgba(96,138,160,0.50)');
+  grd.addColorStop(0.34, 'rgba(46,74,88,0.72)');
+  grd.addColorStop(0.72, 'rgba(16,26,33,0.9)');
+  grd.addColorStop(1, 'rgba(6,10,13,0.98)');
+  g.fillStyle = grd;
+  g.beginPath(); g.arc(S / 2, S / 2, S / 2, 0, Math.PI * 2); g.fill();
+  g.globalCompositeOperation = 'lighter';
+  g.strokeStyle = 'rgba(220,240,255,0.30)';
+  g.lineWidth = 3;
+  g.beginPath(); g.moveTo(S * 0.2, S * 0.72); g.lineTo(S * 0.68, S * 0.24); g.stroke();
+  g.strokeStyle = 'rgba(255,170,110,0.22)';
+  g.lineWidth = 1.6;
+  g.beginPath(); g.moveTo(S * 0.26, S * 0.8); g.lineTo(S * 0.74, S * 0.32); g.stroke();
+  const t = new THREE.CanvasTexture(cv);
+  t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+const TEX_LENS = makeLensTexture();
+
+/* ---------- 几何工具 ---------- */
+function VM(w, h, d, r, mat, seg = 2) {
+  const rad = Math.max(0.0006, Math.min(r, Math.min(w, h, d) * 0.47));
+  const m = new THREE.Mesh(new RoundedBoxGeometry(w, h, d, seg, rad), mat);
+  return m;
+}
+function cylZ(rTop, rBot, len, mat, seg = 14) {
+  const m = new THREE.Mesh(new THREE.CylinderGeometry(rTop, rBot, len, seg), mat);
+  m.rotation.x = Math.PI / 2;
+  return m;
+}
+const _up = new THREE.Vector3(0, 1, 0);
+const _d1 = new THREE.Vector3();
+function boneMesh(a, b, r, mat) {
+  _d1.copy(b).sub(a);
+  const len = _d1.length();
+  const m = new THREE.Mesh(new THREE.CapsuleGeometry(r, Math.max(0.0012, len - r * 1.55), 3, 9), mat);
+  m.position.copy(a).lerp(b, 0.5);
+  m.quaternion.setFromUnitVectors(_up, _d1.normalize());
+  return m;
+}
+function tubeBetween(a, b, rTop, rBot, mat, seg = 14) {
+  _d1.copy(b).sub(a);
+  const len = _d1.length();
+  const m = new THREE.Mesh(new THREE.CylinderGeometry(rTop, rBot, len, seg), mat);
+  m.position.copy(a).lerp(b, 0.5);
+  m.quaternion.setFromUnitVectors(_up, _d1.normalize());
+  return m;
+}
+function ball(r, mat, x, y, z, sx = 1, sy = 1, sz = 1) {
+  const m = new THREE.Mesh(new THREE.SphereGeometry(r, 10, 8), mat);
+  m.position.set(x, y, z);
+  m.scale.set(sx, sy, sz);
+  return m;
+}
+
+/* ---------- 弯曲的手指（绕一根轴环绕） ---------- */
+function curledFinger(parent, C, axis, u, v, R, angles, along, r, mat, jointMat) {
+  const pts = [];
+  for (let i = 0; i < angles.length; i++) {
+    const rr = R * (1 - i * 0.055);
+    pts.push(new THREE.Vector3()
+      .copy(C).addScaledVector(axis, along)
+      .addScaledVector(u, Math.cos(angles[i]) * rr)
+      .addScaledVector(v, Math.sin(angles[i]) * rr));
+  }
+  for (let i = 0; i < pts.length - 1; i++) {
+    parent.add(boneMesh(pts[i], pts[i + 1], r * (1 - i * 0.07), mat));
+  }
+  for (let i = 1; i < pts.length - 1; i++) {
+    const k = ball(r * 0.98, jointMat || mat, pts[i].x, pts[i].y, pts[i].z, 1, 1, 1);
+    parent.add(k);
+  }
+  // 指尖
+  const tip = ball(r * 0.9, mat, pts[pts.length - 1].x, pts[pts.length - 1].y, pts[pts.length - 1].z);
+  parent.add(tip);
+  return pts;
+}
+
+/* ---------- 袖口 + 小臂 ---------- */
+function makeSleeve(wrist, dir, len, r0, r1) {
+  const g = new THREE.Group();
+  const d = dir.clone().normalize();
+  const end = wrist.clone().addScaledVector(d, len);
+  // 袖口（深色，略粗）
+  const cuffA = wrist.clone().addScaledVector(d, -0.012);
+  const cuffB = wrist.clone().addScaledVector(d, 0.042);
+  g.add(tubeBetween(cuffA, cuffB, r0 * 1.06, r0 * 1.02, MAT_CUFF, 16));
+  // 腕带
+  const strapB = wrist.clone().addScaledVector(d, 0.012);
+  const strap = new THREE.Mesh(new THREE.TorusGeometry(r0 * 1.07, r0 * 0.12, 6, 18), MAT_STRAP);
+  strap.position.copy(strapB);
+  strap.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), d);
+  g.add(strap);
+  // 腕带扣（贴在腕带正面）
+  const buckle = VM(r0 * 0.34, r0 * 0.36, 0.008, 0.002, MAT_STEEL);
+  const up = new THREE.Vector3(0, 1, 0).applyQuaternion(strap.quaternion);
+  const right = new THREE.Vector3(1, 0, 0).applyQuaternion(strap.quaternion);
+  buckle.position.copy(strapB)
+    .addScaledVector(up, -r0 * 1.0)
+    .addScaledVector(right, 0);
+  buckle.quaternion.copy(strap.quaternion);
+  buckle.rotateX(Math.PI / 2);
+  g.add(buckle);
+  // 袖子
+  g.add(tubeBetween(cuffB, end, r1 * 1.0, r1 * 1.28, MAT_SLEEVE, 16));
+  // 布褶
+  for (let i = 1; i <= 3; i++) {
+    const f = 0.18 + i * 0.24;
+    const p = wrist.clone().addScaledVector(d, 0.042 + (len - 0.042) * f);
+    const ring = new THREE.Mesh(new THREE.TorusGeometry(r1 * (1.0 + f * 0.26) + 0.0016, 0.0038, 5, 16), MAT_SLEEVE2);
+    ring.position.copy(p);
+    ring.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), d);
+    ring.rotation.z = (i % 2 ? 0.12 : -0.1);
+    g.add(ring);
+  }
+  return g;
+}
+
+/* ---------- 左手（托护木，虎口朝前，手背朝镜头） ---------- */
+function makeSupportHand(cfg = {}) {
+  const H = new THREE.Group();
+  const sx = cfg.side ?? -1;
+  const C = new THREE.Vector3(sx * (cfg.cx || 0), cfg.cy ?? -0.004, cfg.cz ?? -0.55);
+  const R = cfg.R ?? 0.060;
+  const axis = new THREE.Vector3(0, 0, 1);
+  const u = new THREE.Vector3(sx, 0, 0);
+  const v = new THREE.Vector3(0, 1, 0);
+  const sc = cfg.scale ?? 1;
+
+  /* 四指：从左上方（指根）绕过护木顶部，指尖落在右侧。
+     角度 0 = 近侧水平，90° = 正上，180° = 远侧水平 */
+  const defs = [
+    { along: 0.048, a: [0.86, 1.44, 1.96, 2.36], r: 0.0112 },
+    { along: 0.015, a: [0.94, 1.54, 2.08, 2.50], r: 0.0118 },
+    { along: -0.018, a: [0.88, 1.46, 1.98, 2.38], r: 0.0108 },
+    { along: -0.050, a: [0.80, 1.36, 1.86, 2.22], r: 0.0096 },
+  ];
+  defs.forEach((d, i) => {
+    const rr = R * (1 - i * 0.012);
+    const pts = curledFinger(H, C, axis, u, v, rr, d.a, d.along, d.r, MAT_GLOVE, MAT_GLOVE_DARK);
+    // 指缝阴影（深色细条，强化分指）
+    if (i > 0) {
+      const prev = defs[i - 1];
+      const zMid = (d.along + prev.along) / 2;
+      for (let k = 0; k < 2; k++) {
+        const ang = (d.a[k] + d.a[k + 1]) / 2;
+        const rr = R * 0.92;
+        const gp = new THREE.Vector3()
+          .copy(C).addScaledVector(axis, zMid)
+          .addScaledVector(u, Math.cos(ang) * rr)
+          .addScaledVector(v, Math.sin(ang) * rr);
+        const g2 = ball(0.0032, MAT_GLOVE_DARK, gp.x, gp.y, gp.z, 1, 1, 4.6);
+        H.add(g2);
+      }
+    }
+    // 指根关节凸起
+    const kn = pts[0].clone().lerp(pts[1], 0.1);
+    H.add(ball(d.r * 1.05, MAT_GLOVE_PAD, kn.x, kn.y, kn.z, 1.1, 0.85, 1.0));
+  });
+
+  /* 掌部：所有部件相对护木中心 C 定位 */
+  const P = new THREE.Group();
+  P.position.copy(C);
+  H.add(P);
+
+  /* 手背：圆角方体（掌心朝护木，手背朝外） */
+  const palm = VM(0.048, 0.084, 0.070, 0.022, MAT_GLOVE);
+  palm.position.set(sx * 0.042, -0.006, 0.014);
+  palm.rotation.set(0.10, sx * 0.14, -sx * 0.36);
+  P.add(palm);
+  /* 大鱼际（拇指根肉厚） */
+  P.add(ball(0.026, MAT_GLOVE, sx * 0.040, -0.040, 0.048, 1.1, 1.0, 1.2));
+  /* 手背脊线 */
+  const ridge = VM(0.026, 0.056, 0.050, 0.010, MAT_GLOVE);
+  ridge.position.set(sx * 0.026, 0.010, 0.010);
+  ridge.rotation.set(0.08, sx * 0.1, -sx * 0.36);
+  P.add(ridge);
+  /* 掌根 → 手腕 */
+  const heel = ball(0.032, MAT_GLOVE, sx * 0.055, -0.042, 0.058, 1.05, 0.95, 1.1);
+  P.add(heel);
+  /* 手背加强片 */
+  const pad2 = VM(0.013, 0.050, 0.058, 0.006, MAT_GLOVE_PAD);
+  pad2.position.set(sx * 0.066, 0.004, 0.020);
+  pad2.rotation.set(0.05, sx * 0.12, -sx * 0.22);
+  P.add(pad2);
+  /* 手背缝线（横向两道） */
+  for (let i = 0; i < 2; i++) {
+    const seam = new THREE.Mesh(new THREE.CapsuleGeometry(0.0011, 0.056, 2, 5), MAT_STITCH);
+    seam.position.set(sx * 0.068, 0.020 - i * 0.042, 0.018);
+    seam.rotation.set(0, 0.06 * sx, Math.PI / 2 + sx * 0.12);
+    P.add(seam);
+  }
+  /* 指根关节排（knuckle ridge） */
+  for (let i = 0; i < 4; i++) {
+    const kz = 0.040 - i * 0.030;
+    P.add(ball(0.0125, MAT_GLOVE_PAD, sx * 0.042, 0.042, kz, 1.15, 0.75, 1.0));
+  }
+  /* 手背护甲条：横跨指根，强化“这是手” */
+  const knuckleBar = VM(0.014, 0.020, 0.078, 0.008, MAT_GLOVE_PAD);
+  knuckleBar.position.set(sx * 0.046, 0.034, 0.004);
+  knuckleBar.rotation.set(0, 0, -sx * 0.42);
+  P.add(knuckleBar);
+
+  /* 拇指：沿护木近侧前伸，略向上贴住护木 */
+  const th0 = new THREE.Vector3(sx * 0.072, -0.048, 0.044);
+  const th1 = new THREE.Vector3(sx * 0.080, -0.014, -0.014);
+  const th2 = new THREE.Vector3(sx * 0.066, 0.006, -0.076);
+  const th3 = new THREE.Vector3(sx * 0.046, 0.018, -0.112);
+  P.add(boneMesh(th0, th1, 0.0155, MAT_GLOVE));
+  P.add(boneMesh(th1, th2, 0.0142, MAT_GLOVE));
+  P.add(boneMesh(th2, th3, 0.0122, MAT_GLOVE));
+  P.add(ball(0.0142, MAT_GLOVE_DARK, th1.x, th1.y, th1.z));
+  P.add(ball(0.0126, MAT_GLOVE_DARK, th2.x, th2.y, th2.z));
+  P.add(ball(0.0118, MAT_GLOVE, th3.x, th3.y, th3.z));
+  /* 拇指根肉厚 */
+  P.add(ball(0.0195, MAT_GLOVE_PAD, sx * 0.052, -0.036, 0.052, 1.0, 0.9, 1.1));
+  /* 拇指缝线 */
+  const thSeam = new THREE.Mesh(new THREE.CapsuleGeometry(0.0010, 0.060, 2, 5), MAT_STITCH);
+  thSeam.position.set(sx * 0.068, 0.010, 0.012);
+  thSeam.rotation.set(Math.PI / 2 - 0.2, 0, 0);
+  P.add(thSeam);
+
+  /* 小臂：从手腕向右下延伸，出画面右下 */
+  const wrist = new THREE.Vector3(sx * 0.058, -0.056, 0.070);
+  const dirOut = new THREE.Vector3(0.34, -0.86, 0.38).normalize();
+  P.add(makeSleeve(wrist, dirOut, 0.34, 0.0335, 0.0295));
+
+  H.scale.setScalar(sc);
+  return H;
+}
+
+/* ---------- 右手（握把） ---------- */
+function makeGripHand(cfg = {}) {
+  const H = new THREE.Group();
+  const C = new THREE.Vector3(cfg.cx || 0, cfg.cy ?? -0.098, cfg.cz ?? -0.145);
+  const R = cfg.R ?? 0.044;
+  const axis = new THREE.Vector3(0, 1, 0);
+  const u = new THREE.Vector3(1, 0, 0);
+  const v = new THREE.Vector3(0, 0, -1);
+
+  // 指节高度（食指在上）
+  const defs = [
+    { along: 0.034, a: [-0.55, 0.30, 1.16, 1.90], r: 0.0132 },
+    { along: 0.012, a: [-0.52, 0.34, 1.22, 1.98], r: 0.0138 },
+    { along: -0.012, a: [-0.50, 0.30, 1.16, 1.90], r: 0.0128 },
+    { along: -0.034, a: [-0.46, 0.24, 1.06, 1.74], r: 0.0114 },
+  ];
+  defs.forEach((d) => {
+    curledFinger(H, C, axis, u, v, R, d.a, d.along, d.r, MAT_GLOVE, MAT_GLOVE_DARK);
+  });
+
+  const P = new THREE.Group();
+  P.position.copy(C);
+  H.add(P);
+  // 掌（在握把右后方）
+  const palm = VM(0.044, 0.086, 0.040, 0.016, MAT_GLOVE);
+  palm.position.set(0.034, -0.002, 0.030);
+  palm.rotation.set(0.0, 0.2, 0.12);
+  P.add(palm);
+  // 掌背护片
+  const pad = VM(0.020, 0.052, 0.030, 0.008, MAT_GLOVE_PAD);
+  pad.position.set(0.049, -0.004, 0.028);
+  pad.rotation.set(0, 0.25, 0.1);
+  P.add(pad);
+  // 拇指：绕到握把左侧
+  const t0 = new THREE.Vector3(0.036, 0.050, 0.026);
+  const t1 = new THREE.Vector3(0.006, 0.058, -0.012);
+  const t2 = new THREE.Vector3(-0.026, 0.050, -0.030);
+  P.add(boneMesh(t0, t1, 0.0155, MAT_GLOVE));
+  P.add(boneMesh(t1, t2, 0.0135, MAT_GLOVE));
+  P.add(ball(0.0148, MAT_GLOVE_DARK, t1.x, t1.y, t1.z));
+  P.add(ball(0.0126, MAT_GLOVE, t2.x, t2.y, t2.z));
+
+  // 手腕 → 小臂向右下出画
+  const wrist = new THREE.Vector3(0.050, -0.060, 0.030);
+  const dirOut = new THREE.Vector3(0.62, -0.78, 0.10).normalize();
+  P.add(makeSleeve(wrist, dirOut, 0.26, 0.0315, 0.0285));
+
+  return H;
+}
+
+/* ---------- 红点镜 ---------- */
+function makeRedDot(r = 0.021, matBody = MAT_POLY) {
+  const g = new THREE.Group();
+  const W = 0.046, Hh = 0.040;
+  // 前段机身
+  const body = VM(W, Hh, 0.034, 0.008, matBody);
+  body.position.z = -0.026;
+  g.add(body);
+  // 后窗外框
+  const fw = 0.006;
+  const oy = Hh / 2 - fw / 2;
+  const ox = W / 2 - fw / 2;
+  const top = VM(W, fw, 0.008, 0.002, matBody); top.position.set(0, oy, 0.004); g.add(top);
+  const bot = VM(W, fw, 0.008, 0.002, matBody); bot.position.set(0, -oy, 0.004); g.add(bot);
+  const lf = VM(fw, Hh, 0.008, 0.002, matBody); lf.position.set(-ox, 0, 0.004); g.add(lf);
+  const rt = VM(fw, Hh, 0.008, 0.002, matBody); rt.position.set(ox, 0, 0.004); g.add(rt);
+  // 镜片（朝后，可见）
+  const lens = new THREE.Mesh(
+    new THREE.CircleGeometry(r * 0.86, 26),
+    new THREE.MeshBasicMaterial({ map: TEX_LENS, transparent: true, opacity: 0.97 })
+  );
+  lens.position.z = 0.001;
+  g.add(lens);
+  // 镜片外圈金属环
+  const rim = new THREE.Mesh(new THREE.TorusGeometry(r * 0.90, 0.0026, 6, 24), MAT_STEEL_DK);
+  rim.position.z = 0.002;
+  g.add(rim);
+  // 红点（略发光）
+  const dotCore = new THREE.Mesh(new THREE.CircleGeometry(0.0016, 10),
+    new THREE.MeshBasicMaterial({ color: 0xff3a1e }));
+  dotCore.position.z = 0.0035;
+  g.add(dotCore);
+  const dotGlow = new THREE.Mesh(new THREE.CircleGeometry(0.0042, 12),
+    new THREE.MeshBasicMaterial({ color: 0xff2a10, transparent: true, opacity: 0.35, blending: THREE.AdditiveBlending, depthWrite: false }));
+  dotGlow.position.z = 0.0032;
+  g.add(dotGlow);
+  // 调节旋钮（右侧）
+  const knob = new THREE.Mesh(new THREE.CylinderGeometry(0.0072, 0.0072, 0.010, 10), MAT_STEEL);
+  knob.position.set(W / 2 + 0.004, 0.004, -0.020);
+  knob.rotation.z = Math.PI / 2;
+  g.add(knob);
+  // 电池盖（顶部）
+  const cap = new THREE.Mesh(new THREE.CylinderGeometry(0.0095, 0.0095, 0.006, 12), MAT_STEEL_DK);
+  cap.position.set(0, Hh / 2 + 0.001, -0.024);
+  g.add(cap);
+  return g;
+}
+
+/* =========================================================
+   步枪
+   ========================================================= */
+function buildRifle() {
+  const G = new THREE.Group();
+  /* 关键 z 站位：机匣后缘 -0.09（贴近相机但不穿近裁面），
+     机匣前缘 -0.315，护木 -0.315..-0.60，枪口 -0.86 */
+  const Z_R0 = -0.150, Z_R1 = -0.315, Z_H1 = -0.600, Z_MZ = -0.860;
+
+  // 机匣（上）
+  const recv = VM(0.058, 0.092, Z_R0 - Z_R1, 0.008, MAT_STEEL);
+  recv.position.set(0, 0.004, (Z_R0 + Z_R1) / 2);
+  G.add(recv);
+  // 下机匣
+  const lower = VM(0.052, 0.052, 0.150, 0.007, MAT_POLY);
+  lower.position.set(0, -0.052, -0.238);
+  G.add(lower);
+  // 弹匣井
+  const magwell = VM(0.056, 0.030, 0.086, 0.006, MAT_POLY2);
+  magwell.position.set(0, -0.078, -0.232);
+  G.add(magwell);
+  // 抛壳口（近侧可见）
+  const port = VM(0.005, 0.024, 0.058, 0.002, MAT_VENT);
+  port.position.set(-0.0295, 0.020, -0.232);
+  G.add(port);
+  // 抛壳偏转块
+  const deflector = VM(0.010, 0.020, 0.014, 0.004, MAT_STEEL_DK);
+  deflector.position.set(-0.030, 0.034, -0.200);
+  deflector.rotation.z = 0.4;
+  G.add(deflector);
+  // 拉机柄（后上方）
+  const ch = VM(0.024, 0.009, 0.036, 0.004, MAT_STEEL_DK);
+  ch.position.set(0.008, 0.040, -0.162);
+  G.add(ch);
+  // 机匣侧面护板 / 销钉（近侧，增加层次）
+  const sidePlate = VM(0.006, 0.048, 0.150, 0.004, MAT_POLY);
+  sidePlate.position.set(-0.0305, -0.006, -0.236);
+  G.add(sidePlate);
+  for (let i = 0; i < 2; i++) {
+    const pin = new THREE.Mesh(new THREE.CylinderGeometry(0.0055, 0.0055, 0.006, 10), MAT_STEEL_DK);
+    pin.position.set(-0.0325, -0.010 - i * 0.026, -0.190 - i * 0.050);
+    pin.rotation.z = Math.PI / 2;
+    G.add(pin);
+  }
+  // 防尘盖边缘线
+  const dustEdge = VM(0.004, 0.044, 0.004, 0.001, MAT_STEEL_DK);
+  dustEdge.position.set(-0.0308, -0.006, -0.292);
+  G.add(dustEdge);
+
+  // 弹匣扣 / 快慢机（近侧细节）
+  const release = VM(0.010, 0.014, 0.016, 0.003, MAT_STEEL_DK);
+  release.position.set(-0.030, -0.030, -0.205);
+  G.add(release);
+  const selector = new THREE.Mesh(new THREE.CylinderGeometry(0.0072, 0.0072, 0.006, 10), MAT_STEEL);
+  selector.position.set(-0.0315, -0.012, -0.185);
+  selector.rotation.z = Math.PI / 2;
+  G.add(selector);
+  const selectorLever = VM(0.006, 0.020, 0.026, 0.002, MAT_STEEL_DK);
+  selectorLever.position.set(-0.033, -0.008, -0.175);
+  selectorLever.rotation.x = 0.4;
+  G.add(selectorLever);
+
+  // 顶部导轨座（机匣段）
+  const railBase = VM(0.024, 0.015, 0.235, 0.003, MAT_POLY2);
+  railBase.position.set(0, 0.058, -0.232);
+  G.add(railBase);
+  for (let i = 0; i < 23; i++) {
+    const z = -0.152 - i * 0.0074;
+    const t = VM(0.034, 0.0052, 0.0092, 0.0013, MAT_POLY2);
+    t.position.set(0, 0.0685, z);
+    G.add(t);
+  }
+
+  // 护木
+  const hg = VM(0.056, 0.054, Z_R1 - Z_H1, 0.012, MAT_FDE);
+  hg.position.set(0, -0.004, (Z_R1 + Z_H1) / 2);
+  G.add(hg);
+  // 护木顶部导轨
+  const hgRail = VM(0.024, 0.013, 0.280, 0.003, MAT_POLY2);
+  hgRail.position.set(0, 0.032, -0.458);
+  G.add(hgRail);
+  for (let i = 0; i < 13; i++) {
+    const t = VM(0.034, 0.0050, 0.0092, 0.0013, MAT_POLY2);
+    t.position.set(0, 0.0425, -0.330 - i * 0.0212);
+    G.add(t);
+  }
+  // M-LOK 散热槽（两侧，深色内凹）
+  for (let side = -1; side <= 1; side += 2) {
+    for (let i = 0; i < 4; i++) {
+      const slot = VM(0.004, 0.012, 0.048, 0.002, MAT_VENT);
+      slot.position.set(side * 0.0272, -0.004, -0.362 - i * 0.062);
+      G.add(slot);
+    }
+  }
+  // 护木下方短导轨 + 背带环
+  const botRail = VM(0.034, 0.009, 0.120, 0.003, MAT_POLY2);
+  botRail.position.set(0, -0.036, -0.400);
+  G.add(botRail);
+  const sling = new THREE.Mesh(new THREE.TorusGeometry(0.0095, 0.0026, 6, 14), MAT_STEEL);
+  sling.position.set(-0.032, -0.020, -0.352);
+  sling.rotation.y = Math.PI / 2;
+  G.add(sling);
+
+  // 枪管
+  const barrelNut = cylZ(0.0255, 0.0255, 0.026, MAT_STEEL_DK, 6);
+  barrelNut.position.set(0, -0.002, -0.612);
+  G.add(barrelNut);
+  const barrel = cylZ(0.0122, 0.0132, 0.170, MAT_STEEL_DK, 12);
+  barrel.position.set(0, -0.002, -0.700);
+  G.add(barrel);
+  // 导气箍
+  const gasBlock = VM(0.028, 0.028, 0.028, 0.005, MAT_STEEL_DK);
+  gasBlock.position.set(0, 0.014, -0.700);
+  G.add(gasBlock);
+  const gasTube = cylZ(0.0045, 0.0045, 0.110, MAT_STEEL, 8);
+  gasTube.position.set(0, 0.018, -0.650);
+  G.add(gasTube);
+  // 枪口制退器
+  const brake = cylZ(0.0205, 0.0215, 0.072, MAT_STEEL_DK, 12);
+  brake.position.set(0, -0.002, -0.806);
+  G.add(brake);
+  const brakeTip = cylZ(0.0170, 0.0200, 0.014, MAT_STEEL, 12);
+  brakeTip.position.set(0, -0.002, -0.848);
+  G.add(brakeTip);
+  for (let side = -1; side <= 1; side += 2) {
+    for (let i = 0; i < 2; i++) {
+      const p = VM(0.006, 0.010, 0.014, 0.002, MAT_VENT);
+      p.position.set(side * 0.019, 0.000, -0.790 - i * 0.020);
+      G.add(p);
+    }
+  }
+  const muzzle = new THREE.Object3D();
+  muzzle.position.set(0, -0.002, -0.858);
+  G.add(muzzle);
+
+  // 弹匣（弯曲，近侧可见）
+  const magGroup = new THREE.Group();
+  magGroup.position.set(0, -0.072, -0.196);
+  let mz = 0, my = 0, ang = 0.10;
+  for (let i = 0; i < 6; i++) {
+    const seg = VM(0.042, 0.038, 0.080, 0.007, i % 2 ? MAT_POLY : MAT_POLY2);
+    seg.position.set(0, my, mz);
+    seg.rotation.x = ang;
+    magGroup.add(seg);
+    my -= Math.cos(ang) * 0.0375;
+    mz -= Math.sin(ang) * 0.0375;
+    ang += 0.105;
+  }
+  const floor = VM(0.048, 0.012, 0.020, 0.004, MAT_POLY2);
+  floor.position.set(0, my - 0.006, mz - 0.012);
+  floor.rotation.x = ang;
+  magGroup.add(floor);
+  G.add(magGroup);
+
+  // 握把
+  const gripG = new THREE.Group();
+  gripG.position.set(0, -0.062, -0.118);
+  gripG.rotation.x = -0.30;
+  const grip = VM(0.040, 0.104, 0.054, 0.011, MAT_POLY);
+  grip.position.set(0, -0.044, 0);
+  gripG.add(grip);
+  // 握把纹理环
+  for (let i = 0; i < 5; i++) {
+    const t = VM(0.042, 0.008, 0.056, 0.002, MAT_POLY2);
+    t.position.set(0, -0.018 - i * 0.016, 0.001);
+    gripG.add(t);
+  }
+  const gripCap = VM(0.046, 0.010, 0.058, 0.004, MAT_POLY2);
+  gripCap.position.set(0, -0.098, 0.002);
+  gripG.add(gripCap);
+  G.add(gripG);
+
+  // 扳机护圈
+  const guardBot = VM(0.026, 0.007, 0.062, 0.003, MAT_POLY);
+  guardBot.position.set(0, -0.082, -0.162);
+  G.add(guardBot);
+  const guardRear = VM(0.026, 0.026, 0.007, 0.003, MAT_POLY);
+  guardRear.position.set(0, -0.070, -0.133);
+  G.add(guardRear);
+  const trigger = VM(0.009, 0.024, 0.009, 0.003, MAT_STEEL_DK);
+  trigger.position.set(0, -0.066, -0.162);
+  trigger.rotation.x = 0.22;
+  G.add(trigger);
+
+  // 机匣后盖（枪托在画面外，只保留收口）
+  const rearCap = VM(0.046, 0.074, 0.026, 0.013, MAT_POLY2);
+  rearCap.position.set(0, -0.004, -0.150);
+  G.add(rearCap);
+  const rearPlate = VM(0.034, 0.046, 0.008, 0.004, MAT_STEEL_DK);
+  rearPlate.position.set(0, -0.006, -0.163);
+  G.add(rearPlate);
+
+
+  // 红点（装在机匣前段上方，靠近相机）
+  const optic = makeRedDot(0.0195, MAT_POLY2);
+  optic.position.set(0, 0.092, -0.212);
+  G.add(optic);
+  const opticMount = VM(0.028, 0.018, 0.044, 0.004, MAT_POLY2);
+  opticMount.position.set(0, 0.079, -0.212);
+  G.add(opticMount);
+
+  // 前握把（短斜角）
+  const foregrip = VM(0.026, 0.050, 0.026, 0.007, MAT_POLY);
+  foregrip.position.set(0, -0.062, -0.520);
+  foregrip.rotation.x = 0.08;
+  G.add(foregrip);
+
+  const hands = new THREE.Group();
+  hands.add(makeSupportHand({ cy: -0.004, cz: -0.448, R: 0.0430, scale: 1.30 }));
+  hands.add(makeGripHand({ cy: -0.088, cz: -0.128, R: 0.043 }));
+  G.add(hands);
+
+  return {
+    id: 'rifle', group: G, muzzle, sight: new THREE.Vector3(0, 0.092, -0.240),
+    magGroup, hands, hip: { pos: [0.100, -0.144, -0.255], rot: [0.140, 0.100, -0.030], adsZ: -0.175 },
+    eject: new THREE.Vector3(-0.032, 0.020, -0.200),
+    recoil: 1.0,
+  };
+}
+
+/* =========================================================
+   手枪
+   ========================================================= */
+function buildPistol() {
+  const G = new THREE.Group();
+  // 套筒
+  const slide = VM(0.044, 0.046, 0.208, 0.008, MAT_STEEL);
+  slide.position.set(0, 0.012, -0.098);
+  G.add(slide);
+  // 套筒防滑纹
+  for (let i = 0; i < 7; i++) {
+    const s = VM(0.0455, 0.030, 0.004, 0.001, MAT_STEEL_DK);
+    s.position.set(0, 0.012, 0.000 - i * 0.0092);
+    G.add(s);
+  }
+  // 抛壳口
+  const port = VM(0.006, 0.016, 0.052, 0.002, MAT_VENT);
+  port.position.set(0.0215, 0.020, -0.086);
+  G.add(port);
+  // 枪管口
+  const bore = cylZ(0.011, 0.011, 0.016, MAT_VENT, 12);
+  bore.position.set(0, 0.012, -0.206);
+  G.add(bore);
+  // 准星
+  const fs = VM(0.006, 0.008, 0.010, 0.002, MAT_STEEL_DK);
+  fs.position.set(0, 0.040, -0.188);
+  G.add(fs);
+  // 照门
+  const rs = VM(0.026, 0.007, 0.010, 0.002, MAT_STEEL_DK);
+  rs.position.set(0, 0.040, 0.000);
+  G.add(rs);
+  const rsNotch = VM(0.008, 0.004, 0.011, 0.001, MAT_VENT);
+  rsNotch.position.set(0, 0.0435, 0.000);
+  G.add(rsNotch);
+
+  // 下枪身
+  const frame = VM(0.040, 0.040, 0.170, 0.008, MAT_POLY);
+  frame.position.set(0, -0.020, -0.070);
+  G.add(frame);
+  // 握把
+  const gripG = new THREE.Group();
+  gripG.position.set(0, -0.052, 0.006);
+  gripG.rotation.x = -0.22;
+  const grip = VM(0.042, 0.112, 0.056, 0.012, MAT_POLY);
+  grip.position.set(0, -0.048, 0);
+  gripG.add(grip);
+  // 握把纹理块
+  for (let i = 0; i < 4; i++) {
+    const t = VM(0.044, 0.010, 0.050, 0.003, MAT_POLY2);
+    t.position.set(0, -0.020 - i * 0.020, 0.002);
+    gripG.add(t);
+  }
+  // 弹匣底
+  const magBase = VM(0.046, 0.012, 0.060, 0.005, MAT_STEEL_DK);
+  magBase.position.set(0, -0.108, 0.002);
+  gripG.add(magBase);
+  G.add(gripG);
+
+  // 扳机护圈
+  const guard = VM(0.036, 0.008, 0.062, 0.003, MAT_POLY);
+  guard.position.set(0, -0.062, -0.086);
+  G.add(guard);
+  const guardF = VM(0.036, 0.020, 0.008, 0.003, MAT_POLY);
+  guardF.position.set(0, -0.054, -0.052);
+  G.add(guardF);
+  const trigger = VM(0.009, 0.024, 0.009, 0.003, MAT_STEEL_DK);
+  trigger.position.set(0, -0.044, -0.086);
+  trigger.rotation.x = 0.25;
+  G.add(trigger);
+
+  // 战术灯/激光盒
+  const lightBox = VM(0.034, 0.030, 0.062, 0.006, MAT_POLY2);
+  lightBox.position.set(0, -0.046, -0.150);
+  G.add(lightBox);
+  const lightLens = new THREE.Mesh(new THREE.CircleGeometry(0.0105, 16), new THREE.MeshBasicMaterial({ color: 0xdfe9ee }));
+  lightLens.position.set(0, -0.046, -0.1815);
+  lightLens.rotation.y = Math.PI;
+  G.add(lightLens);
+
+  const muzzle = new THREE.Object3D();
+  muzzle.position.set(0, 0.012, -0.214);
+  G.add(muzzle);
+
+  const hands = new THREE.Group();
+  hands.add(makeGripHand({ cy: -0.066, cz: 0.004, R: 0.046 }));
+  const sh = makeSupportHand({ cy: -0.072, cz: -0.010, R: 0.050 });
+  sh.position.set(-0.012, -0.014, 0.012);
+  sh.rotation.z = -0.12;
+  hands.add(sh);
+  G.add(hands);
+
+  return {
+    id: 'pistol', group: G, muzzle, sight: new THREE.Vector3(0, 0.043, -0.150),
+    magGroup: null, hands,
+    hip: { pos: [0.092, -0.080, -0.260], rot: [0.075, 0.180, -0.045], adsZ: -0.430 },
+    eject: new THREE.Vector3(0.030, 0.024, -0.086),
+    recoil: 1.5,
+  };
+}
+
+/* =========================================================
+   霰弹枪
+   ========================================================= */
+function buildShotgun() {
+  const G = new THREE.Group();
+  // 机匣
+  const recv = VM(0.062, 0.086, 0.230, 0.010, MAT_STEEL);
+  recv.position.set(0, -0.004, -0.190);
+  G.add(recv);
+  // 抛壳口
+  const port = VM(0.006, 0.022, 0.070, 0.002, MAT_VENT);
+  port.position.set(0.030, 0.006, -0.200);
+  G.add(port);
+  // 顶部导轨
+  const railBase = VM(0.040, 0.016, 0.190, 0.004, MAT_STEEL_DK);
+  railBase.position.set(0, 0.046, -0.190);
+  G.add(railBase);
+  for (let i = 0; i < 6; i++) {
+    const t = VM(0.039, 0.008, 0.014, 0.002, MAT_STEEL_DK);
+    t.position.set(0, 0.056, -0.110 - i * 0.030);
+    G.add(t);
+  }
+
+  // 长枪管
+  const barrel = cylZ(0.0145, 0.0155, 0.560, MAT_STEEL_DK, 14);
+  barrel.position.set(0, 0.020, -0.610);
+  G.add(barrel);
+  // 弹仓管
+  const magTube = cylZ(0.0125, 0.0125, 0.470, MAT_STEEL, 12);
+  magTube.position.set(0, -0.016, -0.570);
+  G.add(magTube);
+  // 弹仓帽
+  const tubeCap = cylZ(0.0145, 0.0145, 0.022, MAT_STEEL, 12);
+  tubeCap.position.set(0, -0.016, -0.812);
+  G.add(tubeCap);
+  // 枪口
+  const choke = cylZ(0.0175, 0.0155, 0.030, MAT_STEEL_DK, 12);
+  choke.position.set(0, 0.020, -0.876);
+  G.add(choke);
+  const frontBead = ball(0.0042, MAT_STEEL, 0, 0.038, -0.848);
+  G.add(frontBead);
+  const muzzle = new THREE.Object3D();
+  muzzle.position.set(0, 0.020, -0.892);
+  G.add(muzzle);
+
+  // 泵动护木（带环纹）
+  const pumpG = new THREE.Group();
+  pumpG.position.set(0, -0.014, -0.500);
+  const pump = VM(0.076, 0.062, 0.170, 0.018, MAT_FDE);
+  pumpG.add(pump);
+  for (let i = 0; i < 7; i++) {
+    const rib = VM(0.079, 0.068, 0.008, 0.003, MAT_OD);
+    rib.position.set(0, 0, -0.070 + i * 0.024);
+    pumpG.add(rib);
+  }
+  G.add(pumpG);
+
+  // 握把
+  const gripG = new THREE.Group();
+  gripG.position.set(0, -0.070, -0.100);
+  gripG.rotation.x = -0.26;
+  const grip = VM(0.044, 0.106, 0.060, 0.012, MAT_FDE);
+  grip.position.set(0, -0.044, 0);
+  gripG.add(grip);
+  const gripCap = VM(0.050, 0.012, 0.064, 0.005, MAT_OD);
+  gripCap.position.set(0, -0.100, 0.002);
+  gripG.add(gripCap);
+  G.add(gripG);
+  // 扳机护圈
+  const guard = VM(0.032, 0.008, 0.070, 0.003, MAT_POLY);
+  guard.position.set(0, -0.086, -0.140);
+  G.add(guard);
+  const trigger = VM(0.010, 0.026, 0.010, 0.003, MAT_STEEL_DK);
+  trigger.position.set(0, -0.066, -0.150);
+  trigger.rotation.x = 0.2;
+  G.add(trigger);
+
+  // 枪托
+  const stockBody = VM(0.050, 0.090, 0.190, 0.016, MAT_FDE);
+  stockBody.position.set(0, -0.014, 0.100);
+  G.add(stockBody);
+  const cheek = VM(0.042, 0.018, 0.100, 0.006, MAT_OD);
+  cheek.position.set(0, 0.036, 0.086);
+  G.add(cheek);
+  const buttPad = VM(0.054, 0.104, 0.022, 0.008, MAT_POLY2);
+  buttPad.position.set(0, -0.020, 0.190);
+  G.add(buttPad);
+  const sling = new THREE.Mesh(new THREE.TorusGeometry(0.010, 0.0028, 6, 12), MAT_STEEL);
+  sling.position.set(-0.040, -0.040, -0.440);
+  sling.rotation.y = Math.PI / 2;
+  G.add(sling);
+
+  const hands = new THREE.Group();
+  hands.add(makeSupportHand({ cy: -0.014, cz: -0.505, R: 0.062 }));
+  hands.add(makeGripHand({ cy: -0.094, cz: -0.112, R: 0.048 }));
+  G.add(hands);
+
+  return {
+    id: 'shotgun', group: G, muzzle, sight: new THREE.Vector3(0, 0.040, -0.560),
+    magGroup: null, hands,
+    hip: { pos: [0.108, -0.146, -0.215], rot: [0.140, 0.085, -0.030], adsZ: -0.255 },
+    eject: new THREE.Vector3(0.040, 0.010, -0.190),
+    recoil: 2.0,
+  };
+}
+
+/* ---------- 组装三种武器 ---------- */
+const VM_BUILDERS = [buildPistol, buildRifle, buildShotgun];
+const vms = VM_BUILDERS.map((f) => f());
+vms.forEach((v) => { v.group.visible = false; gunGroup.add(v.group); });
+let activeVM = vms[1];
+
+/* ---------- 视模型专用补光（范围很小，不影响场景） ---------- */
+const vmKey = new THREE.PointLight(0xffe0bc, 1.05, 2.8, 2.0);
+vmKey.position.set(0.58, 0.60, 0.52);
+camera.add(vmKey);
+const vmRim = new THREE.PointLight(0x9dc6ff, 0.45, 2.4, 2.0);
+vmRim.position.set(-0.58, 0.34, 0.46);
+camera.add(vmRim);
+const vmFill = new THREE.PointLight(0xffd6b0, 0.35, 1.8, 2.0);
+vmFill.position.set(-0.12, -0.52, 0.22);
+camera.add(vmFill);
+const vmEdge = new THREE.PointLight(0xbfd8ff, 0.95, 1.7, 2.0);
+vmEdge.position.set(-0.34, 0.44, -0.72);
+camera.add(vmEdge);
+
+/* ---------- 枪口焰 ---------- */
+const flashTex = (() => {
+  const S = 128;
+  const cv = document.createElement('canvas');
+  cv.width = cv.height = S;
+  const g = cv.getContext('2d');
+  const grd = g.createRadialGradient(S / 2, S / 2, 2, S / 2, S / 2, S / 2);
+  grd.addColorStop(0, 'rgba(255,255,235,1)');
+  grd.addColorStop(0.22, 'rgba(255,214,140,0.9)');
+  grd.addColorStop(0.55, 'rgba(255,150,60,0.35)');
+  grd.addColorStop(1, 'rgba(255,120,40,0)');
+  g.fillStyle = grd;
+  g.fillRect(0, 0, S, S);
+  return new THREE.CanvasTexture(cv);
+})();
+const muzzleFlashMesh = new THREE.Mesh(
+  new THREE.PlaneGeometry(0.16, 0.16),
+  new THREE.MeshBasicMaterial({ map: flashTex, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false })
+);
+muzzleFlashMesh.visible = false;
+gunGroup.add(muzzleFlashMesh);
+
+/* ---------- 抛壳 ---------- */
+const shellGeo = new THREE.CylinderGeometry(0.0055, 0.0055, 0.021, 7);
+const shells = [];
+for (let i = 0; i < 12; i++) {
+  const m = new THREE.Mesh(shellGeo, MAT_BRASS);
+  m.visible = false;
+  scene.add(m);
+  shells.push({ mesh: m, alive: false, life: 0, vel: new THREE.Vector3(), spin: new THREE.Vector3() });
+}
+function spawnShell() {
+  const s = shells.find((x) => !x.alive) || shells[0];
+  camera.updateMatrixWorld(true);
+  activeVM.group.updateMatrixWorld(true);
+  const p = activeVM.eject.clone();
+  activeVM.group.localToWorld(p);
+  s.mesh.position.copy(p);
+  s.mesh.rotation.set(Math.random() * 3, Math.random() * 3, Math.random() * 3);
+  s.vel.set(1.6 + Math.random() * 0.6, 1.5 + Math.random() * 0.5, 0.5 + Math.random() * 0.4);
+  s.vel.applyQuaternion(camera.quaternion);
+  s.spin.set((Math.random() - 0.5) * 20, (Math.random() - 0.5) * 20, (Math.random() - 0.5) * 20);
+  s.mesh.visible = true;
+  s.alive = true;
+  s.life = 0;
+}
+function updateShells(dt) {
+  for (const s of shells) {
+    if (!s.alive) continue;
+    s.life += dt;
+    if (s.life > 1.6) { s.alive = false; s.mesh.visible = false; continue; }
+    s.vel.y -= 9.8 * dt;
+    s.mesh.position.addScaledVector(s.vel, dt);
+    s.mesh.rotation.x += s.spin.x * dt;
+    s.mesh.rotation.y += s.spin.y * dt;
+    s.mesh.rotation.z += s.spin.z * dt;
+  }
+}
+
+/* ---------- 姿态与动画状态 ---------- */
+const vmAnim = {
+  aim: 0,          // 0 腰射 → 1 开镜
+  kickPos: 0, kickVel: 0,
+  kickRot: 0, kickRotVel: 0,
+  reloadK: 0,
+  swayT: 0,
+  bobT: 0,
+  magDrop: 0,
+  switchK: 0,
+};
+const _vmPos = new THREE.Vector3();
+const _vmRot = new THREE.Euler(0, 0, 0, 'YXZ');
+
+function setActiveWeapon(idx) {
+  const v = vms[idx];
+  if (!v) return;
+  vms.forEach((x) => { x.group.visible = false; });
+  v.group.visible = true;
+  activeVM = v;
+  vmAnim.switchK = 1;
+}
+
+/* 每帧：位置/旋转用弹簧与插值 */
+function vmPoseUpdate(dt, speedK, onGround) {
+  vmAnim.swayT += dt;
+  vmAnim.bobT += dt * (4.2 + speedK * 6.5);
+
+  // ADS 过渡
+  const wantAim = ads ? 1 : 0;
+  vmAnim.aim += (wantAim - vmAnim.aim) * Math.min(1, dt * 11);
+  const a = vmAnim.aim;
+  const aEased = a * a * (3 - 2 * a);
+
+  // 换弹过渡
+  vmAnim.reloadK += ((reloading ? 1 : 0) - vmAnim.reloadK) * Math.min(1, dt * 7);
+
+  // 切枪过渡
+  vmAnim.switchK *= Math.exp(-7 * dt);
+
+  // 后坐弹簧
+  const k = 210, damp = 15;
+  vmAnim.kickVel += (-vmAnim.kickPos * k - vmAnim.kickVel * damp) * dt;
+  vmAnim.kickPos += vmAnim.kickVel * dt;
+  vmAnim.kickRotVel += (-vmAnim.kickRot * k - vmAnim.kickRotVel * damp) * dt;
+  vmAnim.kickRot += vmAnim.kickRotVel * dt;
+
+  const hip = activeVM.hip;
+  const sight = activeVM.sight;
+
+  // 腰射位姿
+  const hipX = hip.pos[0], hipY = hip.pos[1], hipZ = hip.pos[2];
+  const hipRX = hip.rot[0], hipRY = hip.rot[1], hipRZ = hip.rot[2];
+  // 开镜位姿：把瞄具推到画面正中
+  const adsX = -sight.x, adsY = -sight.y, adsZ = (activeVM.hip.adsZ ?? -0.135);
+
+  const rl = vmAnim.reloadK;
+  const dipY = Math.sin(rl * Math.PI) * 0.085;
+  const dipRotX = -Math.sin(rl * Math.PI) * 0.30;
+  const dipRotZ = Math.sin(rl * Math.PI) * 0.42;
+  const sw = vmAnim.switchK;
+
+  // 走路摆动
+  const bobAmp = (0.0022 + speedK * 0.0105) * (1 - aEased * 0.65);
+  const bobX = Math.sin(vmAnim.bobT * 0.5) * bobAmp * 1.35;
+  const bobY = -Math.abs(Math.sin(vmAnim.bobT * 0.5)) * bobAmp * 1.1 + bobAmp * 0.5;
+  // 待机呼吸
+  const t = vmAnim.swayT;
+  const idleX = Math.sin(t * 0.78) * 0.0022;
+  const idleY = Math.sin(t * 1.06 + 1.2) * 0.0018;
+  const idleRZ = Math.sin(t * 0.62) * 0.006;
+  const idleRX = Math.sin(t * 0.9 + 0.6) * 0.004;
+
+  _vmPos.set(
+    hipX + (adsX - hipX) * aEased + bobX + idleX * (1 - aEased * 0.8) - sw * 0.06,
+    hipY + (adsY - hipY) * aEased + bobY + idleY - dipY - sw * 0.05,
+    hipZ + (adsZ - hipZ) * aEased + vmAnim.kickPos * 0.9
+  );
+  gunGroup.position.copy(_vmPos);
+
+  _vmRot.set(
+    hipRX * (1 - aEased) + dipRotX + idleRX * (1 - aEased) + vmAnim.kickRot * 0.8 + sw * 0.25,
+    hipRY * (1 - aEased),
+    hipRZ * (1 - aEased) + dipRotZ + idleRZ + sw * 0.3
+  );
+  gunGroup.rotation.copy(_vmRot);
+
+  // 换弹时弹匣动作
+  if (activeVM.magGroup) {
+    const drop = Math.max(0, Math.sin(rl * Math.PI * 1.15));
+    activeVM.magGroup.position.y = -0.058 - drop * 0.14;
+    activeVM.magGroup.position.z = -0.232 - drop * 0.02;
+    activeVM.magGroup.rotation.z = drop * 0.35;
+  }
+
+  // 枪口焰
+  if (muzzleFlash > 0) {
+    muzzleFlashMesh.visible = true;
+    const s = 0.75 + Math.random() * 0.5;
+    muzzleFlashMesh.scale.set(s, s, s);
+    muzzleFlashMesh.position.copy(activeVM.muzzle.position);
+    muzzleFlashMesh.rotation.set(0, 0, Math.random() * Math.PI);
+  } else if (muzzleFlashMesh.visible) {
+    muzzleFlashMesh.visible = false;
+  }
+
+  updateShells(dt);
+}
+
 
 /* =========================================================
    4. 对象池：曳光 · 弹丸 · 火花
@@ -1170,23 +2548,8 @@ function updatePlayer(dt) {
     camera.updateProjectionMatrix();
   }
 
-  // 枪的位置：腰射在右下，开镜靠中
-  const wantX = ads ? -0.10 : 0.11;
-  const wantY = ads ? -0.02 : -0.05;
-  const wantZ = ads ? -0.24 : -0.32;
-  viewModel.position.x += (wantX - viewModel.position.x) * Math.min(1, dt * 14);
-  viewModel.position.y += (wantY - viewModel.position.y) * Math.min(1, dt * 14);
-  viewModel.position.z += (wantZ - viewModel.position.z) * Math.min(1, dt * 14);
-
-  // 武器摆动
-  const t = performance.now() * 0.004;
-  const speedK = Math.min(1, player.vel.length() / CFG.player.sprint);
-  gunKick *= Math.exp(-14 * dt);
-  gunGroup.position.set(
-    Math.sin(t * 1.1) * 0.004 * (1 + speedK * 2),
-    Math.abs(Math.cos(t)) * 0.004 * (1 + speedK * 2),
-    gunKick
-  );
+  // 视模型姿态（待机呼吸 / 走路摆动 / 后坐 / 开镜 / 换弹）
+  vmPoseUpdate(dt, Math.min(1, player.vel.length() / CFG.player.sprint), player.onGround);
 
   // 回血
   if (performance.now() / 1000 - player.lastDamage > CFG.regen.delay && player.hp < CFG.player.hp) {
@@ -1215,6 +2578,7 @@ function damageRelay(r, dmg) {
 
 function damagePlayer(amount) {
   if (state !== 'playing') return;
+  if (window.__god) return;
   player.hp = Math.max(0, player.hp - amount);
   player.lastDamage = performance.now() / 1000;
   updateHUD();
@@ -1270,26 +2634,7 @@ function switchWeapon(index) {
 }
 
 function applyWeaponLook() {
-  const w = WEAPONS[currentWeapon];
-  if (typeof viewModel === 'undefined') return;
-  viewModel.scale.setScalar(w.vmScale || 0.5);
-
-  const isPistol = w.id === 'pistol';
-  const isShotgun = w.id === 'shotgun';
-
-  // 手枪：去掉枪托和护木，枪管缩短
-  stock.visible = !isPistol;
-  handguard.visible = !isPistol;
-  lens.visible = !isPistol;
-  barrel.scale.y = isPistol ? 0.55 : (isShotgun ? 1.35 : 1);
-  brake.position.z = isPistol ? -1.46 : (isShotgun ? -1.70 : -1.58);
-  mag.visible = !isShotgun;
-  mag.scale.y = isShotgun ? 0 : 1;
-  if (isShotgun) handguard.scale.z = 1.25; else handguard.scale.z = 1;
-
-  // 瞄准具位置微调
-  sightBase.position.z = isPistol ? -0.56 : -0.66;
-  sightRing.position.z = isPistol ? -0.60 : -0.72;
+  setActiveWeapon(currentWeapon);
 }
 
 function reload() {
@@ -1322,7 +2667,7 @@ function tryShoot() {
   // 枪口世界坐标（取枪管末端）
   camera.updateMatrixWorld(true);
   const muzzle = new THREE.Vector3();
-  brake.getWorldPosition(muzzle);
+  activeVM.muzzle.getWorldPosition(muzzle);
 
   const dir = new THREE.Vector3(0, 0, -1);
   camera.getWorldDirection(dir);
@@ -1386,9 +2731,14 @@ function tryShoot() {
   muzzleLight.position.copy(muzzle);
   muzzleLight.intensity = w.id === 'shotgun' ? 40 : 26;
 
-  // 后坐力
-  player.pitch = Math.min(1.45, player.pitch + (w.id === 'shotgun' ? 0.02 : 0.006));
-  gunKick = w.kick || 0.05;
+  // 后坐力：相机上跳 + 视模型弹簧
+  player.pitch = Math.min(1.45, player.pitch + (w.id === 'shotgun' ? 0.020 : (w.id === 'pistol' ? 0.012 : 0.006)));
+  const rec = (w.kick || 0.05) * 6.5 * activeVM.recoil;
+  vmAnim.kickVel += rec / Math.max(0.5, WEAPONS[currentWeapon].mag * 0.02);
+  vmAnim.kickVel = Math.min(vmAnim.kickVel, 9);
+  vmAnim.kickRotVel -= rec * 0.55;
+  if (w.id === 'rifle' || w.id === 'shotgun') spawnShell();
+  muzzleFlash = 0.055;
 }
 
 function updateWeapon(dt) {
@@ -1939,6 +3289,28 @@ window.addEventListener('resize', () => {
   bloom.resolution.set(window.innerWidth, window.innerHeight);
 });
 
+/* =========================================================
+   11.5 空气感：天穹 / 体积光 / 尘埃 / 远山 / 眩光
+   ========================================================= */
+const air = createAtmosphere({
+  THREE, scene, camera, renderer,
+  sunDir: sun.position.clone().normalize(),
+  flare: flareU,
+});
+{
+  // 只把大块遮挡物交给眩光遮挡检测，避免每帧遍历所有小零件
+  const occ = [];
+  scene.traverse((o) => {
+    if (!o.isMesh || o.userData.noOcclude) return;
+    if (!o.geometry) return;
+    if (!o.geometry.boundingSphere) o.geometry.computeBoundingSphere();
+    const r = o.geometry.boundingSphere?.radius ?? 0;
+    if (r > 1.2) occ.push(o);
+  });
+  air.setOccluders(occ);
+  air.setOccluderBoxes(colliders);
+}
+
 const clock = new THREE.Clock();
 
 function animate() {
@@ -1992,7 +3364,7 @@ function animate() {
     let y = rp[i * 6 + 1] - rainSpeed[i] * dt;
     if (y < 0.2) y = 20 + Math.random() * 8;
     rp[i * 6 + 1] = y;
-    rp[i * 6 + 4] = y - 0.55;
+    rp[i * 6 + 4] = y - 0.42;
   }
   rainGeo.attributes.position.needsUpdate = true;
   rain.position.x = camera.position.x;
@@ -2004,16 +3376,18 @@ function animate() {
   if (flash > 0) {
     flash -= dt;
     const k = Math.max(0, flash / 0.13);
-    sun.intensity = 0.5 + k * 5.5;
-    hemi.intensity = 0.35 + k * 1.5;
+    sun.intensity = 3.0 + k * 4.0;
+    hemi.intensity = 0.62 + k * 0.9;
   } else {
-    sun.intensity += (0.5 - sun.intensity) * Math.min(1, dt * 6);
-    hemi.intensity += (0.35 - hemi.intensity) * Math.min(1, dt * 6);
+    sun.intensity += (3.0 - sun.intensity) * Math.min(1, dt * 6);
+    hemi.intensity += (0.62 - hemi.intensity) * Math.min(1, dt * 6);
   }
 
   gradePass.uniforms.time.value = performance.now() * 0.001;
+  air.update(performance.now() * 0.001, dt);
   wet.update(performance.now() * 0.001);
   harborProps.update(performance.now() * 0.001);
+  yardProps.update(performance.now() * 0.001);
 
   if (bannerTimer > 0) {
     bannerTimer -= dt;
@@ -2088,10 +3462,23 @@ window.__game = {
   },
   reload: () => reload(),
   switchWeapon: (i) => switchWeapon(i),
+  setAds: (v) => { ads = !!v; },
+  setHip: (x, y, z, rx, ry, rz) => { const h = activeVM.hip; h.pos[0]=x; h.pos[1]=y; h.pos[2]=z; if (rx!==undefined) { h.rot[0]=rx; h.rot[1]=ry; h.rot[2]=rz; } },
+  vm: () => ({ active: activeVM.id, aim: +vmAnim.aim.toFixed(3), pos: gunGroup.position.toArray().map(n => +n.toFixed(3)) }),
+  vmBone: (name) => { const o = activeVM.group.getObjectByName(name); return o ? o.getWorldPosition(new THREE.Vector3()).toArray() : null; },
   damagePlayer: (n = 10) => damagePlayer(n),
   relays: () => relays.map((r, i) => ({ i, alive: r.alive, hp: r.hp })),
   hurtRelay: (i, n = 200) => { const r = relays[i]; if (r) damageRelay(r, n); },
   teleport: (x, z) => { player.pos.set(x, CFG.player.eye, z); },
+  view: (x, z, yaw = 0, pitch = 0, eye) => {
+    player.pos.set(x, eye ?? CFG.player.eye, z);
+    player.vel.set(0, 0, 0);
+    player.yaw = yaw;
+    player.pitch = pitch;
+    camera.rotation.set(pitch, yaw, 0);
+    camera.updateMatrixWorld(true);
+    return true;
+  },
   lookAtRelay: (i) => {
     const r = relays[i];
     if (!r) return false;
@@ -2103,7 +3490,13 @@ window.__game = {
   },
   spawnWaveNow: () => { pendingSpawns = 2; spawnTimer = 0; },
   sceneInfo: () => ({ colliders: colliders.length, tracerPool: tracers.length, orbPool: orbs.length }),
-  three: { THREE, scene, camera, renderer, gunGroup },
+  air: () => air,
+  bloom: (s) => { if (typeof s === 'number') bloom.strength = s; return bloom.strength; },
+  post: (on) => { bloom.enabled = on; gradePass.enabled = on; return on; },
+  grade: () => gradePass.uniforms,
+  vig: (on) => { const v = document.getElementById('vignette'); if (v) v.style.display = on ? '' : 'none'; },
+  flare: (v) => { flareU.uFlareStrength.value = v; return v; },
+  three: { THREE, scene, camera, renderer, gunGroup, vms },
 };
 </script>
 </body>
