@@ -268,6 +268,7 @@ import { createWetGround } from './water.js';
 import { createHarborProps } from './structures.js';
 import { createYardProps } from './props.js';
 import { createAtmosphere, createFlareUniforms, FLARE_GLSL } from './atmosphere.js';
+import { createDistance } from './distance.js';
 
 /* =========================================================
    1. 常量与配置
@@ -946,6 +947,7 @@ const craneColliders = harborProps.colliders
 /* 湿地面（模块） */
 const wet = createWetGround({ THREE, scene, size: CFG.arena * 2 + 12, base: false });
 scene.add(wet.mesh);
+window.__wet = wet;
 wet.excludeFromReflection(rain);
 
 /* 碰撞体集合：轴对齐盒 */
@@ -2537,13 +2539,15 @@ function updatePlayer(dt) {
   crouchK += ((crouch ? 1 : 0) - crouchK) * Math.min(1, dt * 10);
 
   // 相机跟随（蹲下时压低视点）
-  camera.position.copy(player.pos);
-  camera.position.y -= crouchK * 0.52;
-  camera.rotation.set(player.pitch, player.yaw, 0);
+  if (!debugCam) {
+    camera.position.copy(player.pos);
+    camera.position.y -= crouchK * 0.52;
+    camera.rotation.set(player.pitch, player.yaw, 0);
+  }
 
   // ADS 视场角
   const targetFov = ads ? 57 : 76;
-  if (Math.abs(camera.fov - targetFov) > 0.05) {
+  if (!debugCam && Math.abs(camera.fov - targetFov) > 0.05) {
     camera.fov += (targetFov - camera.fov) * Math.min(1, dt * 12);
     camera.updateProjectionMatrix();
   }
@@ -2975,6 +2979,14 @@ let relaysDown = 0;
 let extraction = null;
 let victory = false;
 
+/* 指针锁定：无头/无焦点环境会 reject，吞掉避免控制台报错 */
+function requestLock() {
+  try {
+    const p = canvas.requestPointerLock?.();
+    if (p && typeof p.catch === 'function') p.catch(() => {});
+  } catch (e) { /* ignore */ }
+}
+
 function startGame(forceNoLock = false) {
   resetPlayer();
   enemies.forEach(e => scene.remove(e.mesh));
@@ -3012,7 +3024,7 @@ function startGame(forceNoLock = false) {
   audio.init();
 
   if (!forceNoLock) {
-    canvas.requestPointerLock?.();
+    requestLock();
   }
 }
 
@@ -3030,7 +3042,7 @@ function resumeGame() {
   $('pause').classList.add('hidden');
   state = 'playing';
   audio.init();
-  canvas.requestPointerLock?.();
+  requestLock();
 }
 
 function gameOver() {
@@ -3276,7 +3288,7 @@ $('restartBtnPause').addEventListener('click', () => restartGame());
 
 canvas.addEventListener('click', () => {
   if (state === 'playing' && document.pointerLockElement !== canvas) {
-    canvas.requestPointerLock?.();
+    requestLock();
   }
 });
 
@@ -3311,7 +3323,17 @@ const air = createAtmosphere({
   air.setOccluderBoxes(colliders);
 }
 
+/* =========================================================
+   11.6 远景与细节：对岸终端 / 中景集装箱 / 地面标线 / 绳索杂物
+   ========================================================= */
+const dist = createDistance({
+  THREE, scene,
+  sunDir: sun.position.clone().normalize(),
+  fogColor: 0xd3bda7,
+});
+
 const clock = new THREE.Clock();
+let debugCam = false;
 
 function animate() {
   requestAnimationFrame(animate);
@@ -3409,7 +3431,15 @@ function animate() {
     l.intensity = 45 + Math.sin(t * 1.6 + i * 1.7) * 1.5;
   });
 
+  // per-frame draw-call accounting (debug): info is otherwise reset by the
+  // composer's final fullscreen pass, which always reports 1 call.
+  renderer.info.autoReset = false;
+  renderer.info.reset();
   composer.render();
+  window.__frameInfo = {
+    calls: renderer.info.render.calls,
+    tris: renderer.info.render.triangles,
+  };
 }
 animate();
 
@@ -3491,6 +3521,17 @@ window.__game = {
   spawnWaveNow: () => { pendingSpawns = 2; spawnTimer = 0; },
   sceneInfo: () => ({ colliders: colliders.length, tracerPool: tracers.length, orbPool: orbs.length }),
   air: () => air,
+  dist: () => dist,
+  freeCam: (px, py, pz, tx, ty, tz, fov) => {
+    debugCam = true;
+    camera.position.set(px, py, pz);
+    camera.lookAt(tx, ty, tz);
+    if (fov) { camera.fov = fov; }
+    camera.updateProjectionMatrix();
+    camera.updateMatrixWorld(true);
+    return camera.position.toArray();
+  },
+  freeCamOff: () => { debugCam = false; return true; },
   bloom: (s) => { if (typeof s === 'number') bloom.strength = s; return bloom.strength; },
   post: (on) => { bloom.enabled = on; gradePass.enabled = on; return on; },
   grade: () => gradePass.uniforms,

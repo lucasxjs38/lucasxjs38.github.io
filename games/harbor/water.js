@@ -2,10 +2,19 @@
  * water.js — original wet-ground / harbor-water overlay for Three.js r160.
  *
  * A dark base asphalt plane + one Reflector overlay with a custom shader:
- *   - macro wet mask (procedural canvas texture or supplied maskTexture)
- *   - Fresnel-driven alpha (max 0.55, so it reads wet rather than mirror)
- *   - two independent scrolling ripple layers distorting the reflection UVs
- *   - 22 animated rain-impact rings evaluated in-shader (no extra pass)
+ *   - macro wet mask (procedural canvas texture or supplied maskTexture),
+ *     broken up with fbm so shorelines are crinkly, not blobby
+ *   - roughness-driven anisotropic blur: 9 taps on the reflection target,
+ *     stretched along the receding view direction (per-pixel rotated so the
+ *     taps read as grain, not as ghost copies). Radius grows with
+ *     roughness / distance; dry patches stay matte
+ *   - high-frequency normal perturbation (noise gradients, not sine waves)
+ *     plus rain-ring slopes that visibly bend the reflection
+ *   - luminance speckle that shatters the sun's mirror image into a
+ *     shimmering wet path
+ *   - wet/dry rim darkening and a thin-film colour shift toward the horizon
+ *   - Fresnel-driven alpha (max 0.42, so it reads wet rather than mirror)
+ *   - 26 animated rain-impact rings evaluated in-shader (no extra pass)
  *   - slight blue tint
  *   - optional merged puddle discs that reuse the SAME reflection render target
  *     (they are children of the Reflector, so they are skipped during its
@@ -181,12 +190,26 @@ const VERT = /* glsl */`
   uniform mat4 textureMatrix;
   varying vec4 vUv4;
   varying vec3 vWorldPos;
+  varying vec2 vAway;      // NDC direction from this point toward the viewer
 
   void main() {
     vUv4 = textureMatrix * vec4(position, 1.0);
     vec4 wp = modelMatrix * vec4(position, 1.0);
     vWorldPos = wp.xyz;
-    gl_Position = projectionMatrix * viewMatrix * wp;
+
+    vec4 clip = projectionMatrix * viewMatrix * wp;
+    gl_Position = clip;
+
+    // screen-space direction of "away from the camera" (the receding axis
+    // of the wet plane). Used to streak the reflection blur along view depth.
+    vec3 away = wp.xyz - cameraPosition;
+    away.y = 0.0;
+    float al = length(away);
+    away = al > 1e-4 ? away / al : vec3(0.0, 0.0, 1.0);
+    vec4 clip2 = projectionMatrix * viewMatrix * (wp + vec4(away * 2.0, 0.0));
+    vec2 s0 = clip.xy / max(clip.w, 1e-4);
+    vec2 s1 = clip2.xy / max(clip2.w, 1e-4);
+    vAway = s1 - s0;
   }
 `;
 
@@ -207,9 +230,31 @@ const FRAG = /* glsl */`
   uniform float uFogDensity;
   uniform float uFogNear;
   uniform float uFogFar;
+  uniform vec2 uTexel;
+  uniform float uAspect;
+  uniform float uSlopeGain;
+  uniform float uHalfSize;
 
   varying vec4 vUv4;
   varying vec3 vWorldPos;
+  varying vec2 vAway;
+
+  float hash12(vec2 p) {
+    p = fract(p * vec2(443.8975, 441.4237));
+    p += dot(p, p + 19.19);
+    return fract(p.x * p.y);
+  }
+
+  float vnoise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = hash12(i);
+    float b = hash12(i + vec2(1.0, 0.0));
+    float c = hash12(i + vec2(0.0, 1.0));
+    float d = hash12(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+  }
 
   void main() {
     vec2 q = vWorldPos.xz;
@@ -217,28 +262,56 @@ const FRAG = /* glsl */`
     /* --- macro wet mask ------------------------------------------ */
     vec2 maskUv = q * uMaskScale + 0.5;
     float macro = texture2D(uWetMask, maskUv).r;
-    float wet = smoothstep(0.22, 0.65, macro);
-    wet = clamp(wet, 0.0, 1.0);
-    // a little permanent sheen even on dry-looking asphalt
-    wet = mix(0.17, 1.0, wet);
 
-    /* --- Fresnel -------------------------------------------------- */
+    // break the soft blobby mask into crinkly, organic shorelines
+    float f1 = vnoise(q * 1.05 + 3.7);
+    float f2 = vnoise(q * 3.30 - 1.3);
+    float f3 = vnoise(q * 9.10 + 7.9);
+    float dNear = 1.0 - smoothstep(9.0, 26.0, distance(cameraPosition, vWorldPos));
+    float fbm = f1 * 0.55 + f2 * 0.30 + f3 * 0.15 * dNear;
+
+    float wet = smoothstep(0.26, 0.56, macro * 0.78 + fbm * 0.34 - 0.05);
+    wet = clamp(wet, 0.0, 1.0);
+    float sheen = mix(0.40, 1.0, wet);        // permanent damp sheen
+
+    /* --- view / fresnel ------------------------------------------ */
     vec3 V = normalize(cameraPosition - vWorldPos);
     float fres = pow(1.0 - clamp(V.y, 0.0, 1.0), 2.7);
     float graze = mix(0.26, 1.0, fres);
+    float camDist = distance(cameraPosition, vWorldPos);
 
-    /* --- two-layer ripple jitter ---------------------------------- */
+    /* --- micro relief -------------------------------------------- */
+    float blotch = vnoise(q * 0.55 + vec2(0.0, uTime * 0.015));
+    float filmN = vnoise(q * 2.90 - vec2(uTime * 0.02, 0.0));
+    float grain = vnoise(q * 13.0 + vec2(uTime * 0.42, uTime * 0.27));
+
+    // fine slopes: high-frequency noise only, so the breakup shimmers
+    // like gravel under a film of water instead of rolling in sine waves
+    vec2 micro = vec2(
+      vnoise(q * 6.5 + vec2(0.0, uTime * 0.07)) - 0.5,
+      vnoise(q * 6.5 + vec2(41.7, 11.3)) - 0.5
+    ) * 0.0021;
+    micro += vec2(
+      vnoise(q * 15.0 + vec2(uTime * 0.11, 3.1)) - 0.5,
+      vnoise(q * 15.0 + vec2(7.7, 53.1)) - 0.5
+    ) * 0.0009;
+    micro *= 0.30 + 0.70 * sheen;
+
+    // wind ripples
     float w1 = sin(dot(q, vec2(1.35, 0.42)) + uTime * 1.05)
              + 0.55 * sin(dot(q, vec2(-0.62, 2.05)) - uTime * 0.72);
     float w2 = sin(dot(q, vec2(0.55, -1.9)) + uTime * 1.65 + 1.7)
              + 0.5 * sin(dot(q, vec2(2.4, 0.9)) + uTime * 1.22);
-    vec2 jitter = vec2(w1, w2) * 0.00115;
-    jitter += vec2(w2, -w1) * 0.0006;
-    jitter *= (0.4 + 0.6 * wet) * (0.6 + 0.7 * uRain);
+    vec2 slope = vec2(w1, w2) * 0.00035 + vec2(w2, -w1) * 0.00022;
+    slope += micro;
+    slope *= (0.35 + 0.65 * sheen) * (0.55 + 0.85 * uRain);
+    slope *= 0.75 + 0.50 * blotch;             // calm / windy patches
+    slope *= 0.80 + 0.40 * filmN;
 
     /* --- rain impact rings (single pass, in-shader) --------------- */
     float ringSum = 0.0;
     vec2 ringDir = vec2(0.0);
+    float ringSharp = 0.0;
 
     for (int i = 0; i < RIPPLE_COUNT; i++) {
       vec4 rp = uRipples[i];
@@ -248,58 +321,131 @@ const FRAG = /* glsl */`
 
       vec2 diff = q - rp.xy;
       float dlen = sqrt(max(dot(diff, diff), 1e-6));
-      float radius = age * 0.50 + 0.02;
-      float width = 0.030 + age * 0.055;
+      float radius = age * 0.48 + 0.02;
+      float width = 0.034 + age * 0.052;
       float band = 1.0 - smoothstep(0.0, width, abs(dlen - radius));
       float fade = 1.0 - age / life;
       float ring = band * fade * fade;
 
       ringSum += ring;
+      ringSharp = max(ringSharp, ring);
       ringDir += diff / max(dlen, 1e-4) * ring;
     }
     ringSum = clamp(ringSum, 0.0, 1.0);
 
-    float camDist = distance(cameraPosition, vWorldPos);
     // do not let a ring right at the player's feet become a giant decal
     float ringFade = smoothstep(1.5, 6.0, camDist);
     float ringA = ringSum * ringFade;
 
-    jitter += ringDir * 0.0055 * (0.35 + 0.65 * wet) * ringFade;
-    jitter += vec2(-ringDir.y, ringDir.x) * 0.0025 * wet * ringFade;
+    // a ring is a real surface slope: it bends the reflection
+    slope += ringDir * 0.030 * ringFade * (0.30 + 0.70 * sheen);
+    slope += vec2(-ringDir.y, ringDir.x) * 0.014 * ringFade * sheen;
+    slope *= uSlopeGain;
 
-    /* --- reflection lookup ---------------------------------------- */
+    /* --- roughness: dry = matte, wet = glossy, far = blurrier ------ */
+    float rough = mix(0.92, 0.14, wet);
+    rough = mix(rough, 1.0, 0.28 * (1.0 - blotch));
+    rough += clamp(camDist, 0.0, 60.0) * 0.0110;
+    rough += uRain * 0.035;
+    rough = clamp(rough, 0.0, 1.0);
+
+    /* --- reflection uv ------------------------------------------- */
     vec2 uv = vUv4.xy / max(vUv4.w, 1e-4);
-    vec3 refl = texture2D(tDiffuse, uv + jitter * 1.9).rgb;
+    // near field: shimmer; far field: let the blur do the work instead of
+    // sliding the whole silhouette around
+    // bounded overall: the distortion must never slide a whole silhouette
+    float offGain = min(1.15, (0.35 + 0.95 * sheen) * (0.55 + 0.80 * graze))
+                  * clamp(1.9 / (1.0 + camDist * 0.11), 0.22, 1.35);
+    vec2 off = slope * offGain;
 
-    // keep the dark asphalt dark: dim reflections of the flat night sky,
-    // keep the bright things (lamps, lit container faces, moon) punchy
-    // compress the sun's mirror image so the wet ground keeps texture
-    refl = refl / (1.0 + refl * 0.45);
+    // per-pixel grain keeps the specular blob from being a flat plateau
+    float gj = hash12(gl_FragCoord.xy * 1.31);
+    off += (vec2(gj, hash12(gl_FragCoord.xy + 17.3)) - 0.5) * 0.0022 * (0.25 + rough);
+
+    /* --- anisotropic blur along the receding direction ------------ */
+    vec2 sdir = vAway * vec2(uAspect, 1.0);
+    float sl = length(sdir);
+    sdir = sl > 1e-5 ? sdir / sl : vec2(0.0, 1.0);
+    // stretch the kernel along the receding axis (long wet smears)
+    sdir = normalize(vec2(sdir.x, sdir.y * 2.4));
+    vec2 pdir = vec2(-sdir.y, sdir.x);
+
+    // rotate per pixel: turns 9 discrete taps into soft grain
+    float ka = (hash12(gl_FragCoord.xy * 0.731) - 0.5) * 1.0;
+    float ca = cos(ka), sa = sin(ka);
+    sdir = vec2(sdir.x * ca - sdir.y * sa, sdir.x * sa + sdir.y * ca);
+    pdir = vec2(-sdir.y, sdir.x);
+
+    float R = (2.40 + 22.0 * rough * rough) * uTexel.y;
+    vec2 base = uv + off;
+
+    vec3 refl = texture2D(tDiffuse, base).rgb * 0.27;
+    refl += (texture2D(tDiffuse, base + sdir * R * 2.6).rgb
+           + texture2D(tDiffuse, base - sdir * R * 2.6).rgb) * 0.11;
+    refl += (texture2D(tDiffuse, base + pdir * R * 0.85).rgb
+           + texture2D(tDiffuse, base - pdir * R * 0.85).rgb) * 0.11;
+    refl += (texture2D(tDiffuse, base + (sdir * 1.3 + pdir * 0.7) * R).rgb
+           + texture2D(tDiffuse, base + (sdir * 1.3 - pdir * 0.7) * R).rgb
+           + texture2D(tDiffuse, base - (sdir * 1.3 + pdir * 0.7) * R).rgb
+           + texture2D(tDiffuse, base - (sdir * 1.3 - pdir * 0.7) * R).rgb) * 0.0725;
+
+    /* --- highlight roll-off: sun becomes a streak, not a slab ----- */
     float reflLum = dot(refl, vec3(0.2126, 0.7152, 0.0722));
-    refl *= mix(0.52, 1.20, smoothstep(0.002, 0.055, reflLum));
+    refl *= 1.0 / (1.0 + max(0.0, reflLum - 0.30) * 1.05);
+    reflLum = dot(refl, vec3(0.2126, 0.7152, 0.0722));
+    refl *= mix(0.50, 1.22, smoothstep(0.002, 0.055, reflLum));
 
-    // cool harbor tint + ring highlight
+    // broken glints inside the sun path
+    float glint = smoothstep(0.50, 0.84, grain) * smoothstep(0.10, 0.55, reflLum);
+    refl *= 1.0 + glint * 1.05 * sheen;
+
+    // fine wet-asphalt speckle: breaks the sun's mirror image into a
+    // shimmering path instead of one smooth blob
+    float sp1 = vnoise(q * 23.0 + vec2(0.0, uTime * 0.05));
+    float sp2 = vnoise(q * 6.5 + vec2(uTime * 0.03, 11.0));
+    float sp3 = vnoise(q * 61.0 + 5.0);
+    float sn = sp1 * 0.50 + sp2 * 0.34 + sp3 * 0.16;
+    float speck = mix(0.22, 2.10, smoothstep(0.24, 0.78, sn));
+    float speckAmt = smoothstep(0.03, 0.24, reflLum) * (0.30 + 0.70 * sheen);
+    refl *= mix(1.0, speck, speckAmt);
+
+    // soft shoulder on the sun's core so the tone map keeps the grain
+    refl = refl / (1.0 + max(vec3(0.0), refl - 0.95) * 0.9);
+
+    /* --- water tint / thin-film colour shift ---------------------- */
     vec3 tinted = mix(refl, refl * vec3(1.00, 0.985, 0.95), 0.55);
-    tinted += uTint * 0.075 * wet;
-    tinted += uTint * ringA * 0.30 * wet;
-    tinted += vec3(0.95, 0.86, 0.70) * ringA * 0.20 * wet;
+    tinted += uTint * 0.070 * sheen;
+
+    float filmEdge = smoothstep(0.55, 1.0, fres) * smoothstep(6.0, 44.0, camDist);
+    tinted = mix(tinted, tinted * vec3(0.82, 0.96, 1.14) + uTint * 0.035, filmEdge * 0.55);
+
+    // wet/dry rim: darkening where the film thins out
+    float rim = clamp(4.0 * wet * (1.0 - wet), 0.0, 1.0);
+    tinted *= 1.0 - 0.30 * rim;
+
+    tinted += uTint * ringA * 0.12 * sheen;
+    tinted += vec3(0.95, 0.86, 0.70) * ringSharp * 0.16 * sheen * ringFade;
 
     /* --- alpha, hard-capped so it never becomes a mirror ---------- */
-    float alpha = wet * graze * 0.40;
-    alpha += ringA * (0.35 + 0.65 * wet) * 0.33;
-    alpha = max(alpha, 0.03 * graze);
+    float alpha = wet * graze * 0.34;
+    alpha *= 0.55 + 0.45 * wet;
+    alpha += ringA * (0.35 + 0.65 * wet) * 0.26;
+    alpha = max(alpha, 0.025 * graze * sheen);
     alpha = clamp(alpha, 0.0, 0.42);
 
+    // never let the overlay's own plane edge show as a hard line
+    vec2 edgeD = vec2(uHalfSize - abs(q.x), uHalfSize - abs(q.y));
+    alpha *= smoothstep(0.0, 5.0, min(edgeD.x, edgeD.y));
+
     /* --- fade with scene fog so the overlay dies at the horizon --- */
-    float dist = camDist;
-    float fog = 0.0;
+    float fogAmt = 0.0;
     if (uFogMode > 0.5 && uFogMode < 1.5) {
-      float fd = uFogDensity * dist;
-      fog = 1.0 - exp(-fd * fd);
+      float fd = uFogDensity * camDist;
+      fogAmt = 1.0 - exp(-fd * fd);
     } else if (uFogMode >= 1.5) {
-      fog = smoothstep(uFogNear, uFogFar, dist);
+      fogAmt = smoothstep(uFogNear, uFogFar, camDist);
     }
-    alpha *= (1.0 - clamp(fog, 0.0, 0.985));
+    alpha *= (1.0 - clamp(fogAmt, 0.0, 0.985));
 
     gl_FragColor = vec4(tinted, alpha);
 
@@ -317,6 +463,7 @@ const PUDDLE_VERT = /* glsl */`
   varying vec2 vLocal;
   varying vec2 vCenter;
   varying float vRadius;
+  varying vec2 vAway;
 
   void main() {
     vUv4 = textureMatrix * vec4(position, 1.0);
@@ -325,7 +472,16 @@ const PUDDLE_VERT = /* glsl */`
     vLocal = position.xy;
     vCenter = aCenter;
     vRadius = aRadius;
-    gl_Position = projectionMatrix * viewMatrix * wp;
+
+    vec4 clip = projectionMatrix * viewMatrix * wp;
+    gl_Position = clip;
+
+    vec3 away = wp.xyz - cameraPosition;
+    away.y = 0.0;
+    float al = length(away);
+    away = al > 1e-4 ? away / al : vec3(0.0, 0.0, 1.0);
+    vec4 clip2 = projectionMatrix * viewMatrix * (wp + vec4(away * 2.0, 0.0));
+    vAway = clip2.xy / max(clip2.w, 1e-4) - clip.xy / max(clip.w, 1e-4);
   }
 `;
 
@@ -344,12 +500,32 @@ const PUDDLE_FRAG = /* glsl */`
   uniform float uFogDensity;
   uniform float uFogNear;
   uniform float uFogFar;
+  uniform vec2 uTexel;
+  uniform float uAspect;
 
   varying vec4 vUv4;
   varying vec3 vWorldPos;
   varying vec2 vLocal;
   varying vec2 vCenter;
   varying float vRadius;
+  varying vec2 vAway;
+
+  float hash12(vec2 p) {
+    p = fract(p * vec2(443.8975, 441.4237));
+    p += dot(p, p + 19.19);
+    return fract(p.x * p.y);
+  }
+
+  float vnoise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = hash12(i);
+    float b = hash12(i + vec2(1.0, 0.0));
+    float c = hash12(i + vec2(0.0, 1.0));
+    float d = hash12(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+  }
 
   void main() {
     vec2 q = vWorldPos.xz;
@@ -357,23 +533,35 @@ const PUDDLE_FRAG = /* glsl */`
     /* puddle footprint: soft irregular edge */
     vec2 lp = vLocal - vCenter;
     float rr = length(lp) / max(vRadius, 1e-3);
-    float wob = 0.06 * sin(atan(lp.y, lp.x) * 5.0 + vRadius * 9.0);
-    float edge = 1.0 - smoothstep(0.74, 1.0, rr + wob);
+    float wob = 0.06 * sin(atan(lp.y, lp.x) * 5.0 + vRadius * 9.0)
+              + 0.025 * sin(atan(lp.y, lp.x) * 11.0 - vRadius * 17.0);
+    float edge = 1.0 - smoothstep(0.58, 1.0, rr + wob);
     if (edge <= 0.001) discard;
 
     vec3 V = normalize(cameraPosition - vWorldPos);
     float fres = pow(1.0 - clamp(V.y, 0.0, 1.0), 2.4);
     float graze = mix(0.3, 1.0, fres);
+    float camDist = distance(cameraPosition, vWorldPos);
+
+    /* --- slopes: wind + fine film + rain rings -------------------- */
+    float grain = vnoise(q * 12.0 + vec2(uTime * 0.4, uTime * 0.3));
+    vec2 micro = vec2(
+      sin(q.x * 8.1 + q.y * 2.4 + uTime * 1.4)
+        + 0.6 * sin(q.x * 21.0 - q.y * 15.0 - uTime * 2.3),
+      cos(q.y * 7.2 - q.x * 2.9 + uTime * 1.2)
+        + 0.6 * cos(q.y * 18.5 + q.x * 12.7 + uTime * 2.0)
+    ) * 0.0020;
 
     float w1 = sin(dot(q, vec2(1.9, 0.5)) + uTime * 1.2)
              + 0.5 * sin(dot(q, vec2(-0.8, 2.4)) - uTime * 0.8);
     float w2 = sin(dot(q, vec2(0.7, -2.2)) + uTime * 1.8 + 2.1)
              + 0.5 * sin(dot(q, vec2(2.7, 1.1)) + uTime * 1.35);
-    vec2 jitter = vec2(w1, w2) * 0.0012 + vec2(w2, -w1) * 0.0007;
-    jitter *= 0.6 + 0.6 * uRain;
+    vec2 slope = vec2(w1, w2) * 0.0011 + vec2(w2, -w1) * 0.0007 + micro * 0.8;
+    slope *= 0.65 + 0.55 * uRain;
 
     float ringSum = 0.0;
     vec2 ringDir = vec2(0.0);
+    float ringSharp = 0.0;
     for (int i = 0; i < RIPPLE_COUNT; i++) {
       vec4 rp = uRipples[i];
       float age = rp.z;
@@ -381,46 +569,85 @@ const PUDDLE_FRAG = /* glsl */`
       if (age >= life) continue;
       vec2 diff = q - rp.xy;
       float dlen = sqrt(max(dot(diff, diff), 1e-6));
-      float radius = age * 0.50 + 0.02;
-      float width = 0.030 + age * 0.055;
+      float radius = age * 0.42 + 0.02;
+      float width = 0.026 + age * 0.040;
       float band = 1.0 - smoothstep(0.0, width, abs(dlen - radius));
       float fade = 1.0 - age / life;
       float ring = band * fade * fade;
       ringSum += ring;
+      ringSharp = max(ringSharp, ring);
       ringDir += diff / max(dlen, 1e-4) * ring;
     }
     ringSum = clamp(ringSum, 0.0, 1.0);
 
-    float camDist = distance(cameraPosition, vWorldPos);
     float ringFade = smoothstep(1.5, 6.0, camDist);
     float ringA = ringSum * ringFade;
 
-    jitter += ringDir * 0.006 * ringFade;
-    jitter += vec2(-ringDir.y, ringDir.x) * 0.003 * ringFade;
+    slope += ringDir * 0.013 * ringFade;
+    slope += vec2(-ringDir.y, ringDir.x) * 0.006 * ringFade;
+
+    /* --- roughness / blur ---------------------------------------- */
+    float rough = 0.05 + camDist * 0.0035 + uRain * 0.02;
+    rough = clamp(rough + (1.0 - edge) * 0.25, 0.0, 1.0);
 
     vec2 uv = vUv4.xy / max(vUv4.w, 1e-4);
-    vec3 refl = texture2D(tDiffuse, uv + jitter * 1.9).rgb;
-    // compress the sun's mirror image so the wet ground keeps texture
-    refl = refl / (1.0 + refl * 0.45);
-    float reflLum = dot(refl, vec3(0.2126, 0.7152, 0.0722));
-    refl *= mix(0.52, 1.20, smoothstep(0.002, 0.055, reflLum));
-    vec3 tinted = mix(refl, refl * vec3(1.00, 0.985, 0.95), 0.55);
-    tinted += uTint * 0.04 + uTint * ringA * 0.28;
-    tinted += vec3(0.90, 0.82, 0.66) * ringA * 0.10;
+    float offGain = (0.40 + 0.35 * graze) * (0.80 + clamp(camDist, 0.0, 45.0) * 0.012);
+    vec2 off = slope * offGain;
+    float gj = hash12(gl_FragCoord.xy * 1.37);
+    off += (vec2(gj, hash12(gl_FragCoord.xy + 23.1)) - 0.5) * 0.0018 * (0.3 + rough);
 
-    float alpha = edge * (0.20 + 0.25 * fres);
-    alpha += edge * ringA * 0.18;
+    vec2 sdir = vAway * vec2(uAspect, 1.0);
+    float sl = length(sdir);
+    sdir = sl > 1e-5 ? sdir / sl : vec2(0.0, 1.0);
+    vec2 pdir = vec2(-sdir.y, sdir.x);
+
+    float R = (0.55 + 9.0 * rough * rough) * uTexel.y;
+    vec2 base = uv + off;
+
+    vec3 refl = texture2D(tDiffuse, base).rgb * 0.27;
+    refl += (texture2D(tDiffuse, base + sdir * R * 2.6).rgb
+           + texture2D(tDiffuse, base - sdir * R * 2.6).rgb) * 0.11;
+    refl += (texture2D(tDiffuse, base + pdir * R * 0.85).rgb
+           + texture2D(tDiffuse, base - pdir * R * 0.85).rgb) * 0.11;
+    refl += (texture2D(tDiffuse, base + (sdir * 1.3 + pdir * 0.7) * R).rgb
+           + texture2D(tDiffuse, base + (sdir * 1.3 - pdir * 0.7) * R).rgb
+           + texture2D(tDiffuse, base - (sdir * 1.3 + pdir * 0.7) * R).rgb
+           + texture2D(tDiffuse, base - (sdir * 1.3 - pdir * 0.7) * R).rgb) * 0.0725;
+
+    float reflLum = dot(refl, vec3(0.2126, 0.7152, 0.0722));
+    refl *= 1.0 / (1.0 + max(0.0, reflLum - 0.30) * 1.05);
+    reflLum = dot(refl, vec3(0.2126, 0.7152, 0.0722));
+    refl *= mix(0.50, 1.22, smoothstep(0.002, 0.055, reflLum));
+
+    float glint = smoothstep(0.55, 0.88, grain) * smoothstep(0.12, 0.5, reflLum);
+    refl *= 1.0 + glint * 0.45;
+
+    vec3 tinted = mix(refl, refl * vec3(1.00, 0.985, 0.95), 0.55) * 0.93;
+    tinted += uTint * 0.05;
+
+    // thin film cools toward the horizon
+    float filmEdge = smoothstep(0.55, 1.0, fres) * smoothstep(6.0, 44.0, camDist);
+    tinted = mix(tinted, tinted * vec3(0.82, 0.96, 1.14) + uTint * 0.03, filmEdge * 0.5);
+
+    // wet rim darkening
+    float rim = pow(1.0 - edge, 1.4);
+    tinted *= 1.0 - 0.38 * rim;
+
+    tinted += uTint * ringA * 0.22;
+    tinted += vec3(0.90, 0.82, 0.66) * ringSharp * 0.12 * ringFade;
+
+    float alpha = edge * (0.27 + 0.28 * fres);
+    alpha += edge * ringA * 0.16;
     alpha = clamp(alpha, 0.0, 0.42);
 
-    float dist = distance(cameraPosition, vWorldPos);
-    float fog = 0.0;
+    float fogAmt = 0.0;
     if (uFogMode > 0.5 && uFogMode < 1.5) {
-      float fd = uFogDensity * dist;
-      fog = 1.0 - exp(-fd * fd);
+      float fd = uFogDensity * camDist;
+      fogAmt = 1.0 - exp(-fd * fd);
     } else if (uFogMode >= 1.5) {
-      fog = smoothstep(uFogNear, uFogFar, dist);
+      fogAmt = smoothstep(uFogNear, uFogFar, camDist);
     }
-    alpha *= (1.0 - clamp(fog, 0.0, 0.985));
+    alpha *= (1.0 - clamp(fogAmt, 0.0, 0.985));
 
     gl_FragColor = vec4(tinted, alpha);
 
@@ -499,7 +726,7 @@ export function createWetGround({
   maskTexture = null,
   puddles = true,
   base = true,
-  reflectionResolution = 1024,
+  reflectionResolution = 1536,
 } = {}) {
   if (!THREE) throw new Error('createWetGround: THREE is required');
   if (!scene) throw new Error('createWetGround: scene is required');
@@ -545,6 +772,11 @@ export function createWetGround({
     uFogDensity: { value: fog && fog.isFogExp2 ? fog.density : 0 },
     uFogNear: { value: fog && fog.isFog ? fog.near : 1 },
     uFogFar: { value: fog && fog.isFog ? fog.far : 1000 },
+    uSlopeGain: { value: 1 },
+    uHalfSize: { value: size * 0.5 },
+    uTexel: { value: new THREE.Vector2(1 / reflectionResolution, 1 / reflectionResolution) },
+    uAspect: { value: (typeof window !== 'undefined' && window.innerHeight)
+      ? window.innerWidth / window.innerHeight : 1.6 },
   };
 
   /* ---------------- wet mask ---------------- */
@@ -568,6 +800,10 @@ export function createWetGround({
       uFogDensity: shared.uFogDensity,
       uFogNear: shared.uFogNear,
       uFogFar: shared.uFogFar,
+      uTexel: shared.uTexel,
+      uAspect: shared.uAspect,
+      uSlopeGain: shared.uSlopeGain,
+      uHalfSize: shared.uHalfSize,
     },
     vertexShader: VERT,
     fragmentShader: FRAG,
@@ -603,6 +839,10 @@ export function createWetGround({
   u.uFogDensity = shared.uFogDensity;
   u.uFogNear = shared.uFogNear;
   u.uFogFar = shared.uFogFar;
+  u.uTexel = shared.uTexel;
+  u.uAspect = shared.uAspect;
+  u.uSlopeGain = shared.uSlopeGain;
+  u.uHalfSize = shared.uHalfSize;
   u.uMaskScale.value = 1 / size;
   u.uWetMask.value = mask;
 
@@ -644,6 +884,8 @@ export function createWetGround({
         uFogDensity: shared.uFogDensity,
         uFogNear: shared.uFogNear,
         uFogFar: shared.uFogFar,
+        uTexel: shared.uTexel,
+        uAspect: shared.uAspect,
       },
       vertexShader: PUDDLE_VERT,
       fragmentShader: PUDDLE_FRAG,
@@ -697,6 +939,11 @@ export function createWetGround({
     lastTime = now;
 
     shared.uTime.value = now;
+
+    if (typeof window !== 'undefined' && window.innerHeight) {
+      const aspect = window.innerWidth / window.innerHeight;
+      if (Math.abs(shared.uAspect.value - aspect) > 1e-3) shared.uAspect.value = aspect;
+    }
 
     for (let i = 0; i < RIPPLE_COUNT; i++) {
       const r = ripples[i];
