@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>NEON RANGE · 霓虹训练场</title>
+<title>HARBOR · 雨夜港口</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='12' fill='%230b0718'/%3E%3Cpath d='M32 8 L38 26 L56 32 L38 38 L32 56 L26 38 L8 32 L26 26 Z' fill='%23ff2d6f'/%3E%3C/svg%3E">
 <style>
   :root{
@@ -189,9 +189,9 @@
 <!-- 开始 -->
 <div class="overlay" id="menu">
   <div class="panel">
-    <div class="kicker">NEON RANGE / 霓虹训练场</div>
-    <h1>NEON <span>RANGE</span></h1>
-    <p class="tagline">低多边形靶场。清掉每一波无人机，活得越久分越高。</p>
+    <div class="kicker">HARBOR / 雨夜港口</div>
+    <h1>HARBOR <span>PORT</span></h1>
+    <p class="tagline">黄昏集装箱码头。切断三座中继，然后从撤离圈离开。</p>
     <ul class="keys">
       <li><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> 移动</li>
       <li><kbd>Shift</kbd> 冲刺</li>
@@ -891,7 +891,7 @@ function lightPool(x, z, radius, color) {
   });
   const m = new THREE.Mesh(
     new THREE.PlaneGeometry(radius * 2, radius * 2),
-    new THREE.MeshBasicMaterial({ map: tex, transparent: true, opacity: 0.22, depthWrite: false, blending: THREE.AdditiveBlending })
+    new THREE.MeshBasicMaterial({ map: tex, transparent: true, opacity: 0.15, depthWrite: false, blending: THREE.AdditiveBlending })
   );
   m.rotation.x = -Math.PI / 2;
   m.position.set(x, 0.015, z);
