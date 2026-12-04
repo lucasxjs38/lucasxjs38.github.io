@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <title>HARBOR · 雨夜港口</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='12' fill='%230b0718'/%3E%3Cpath d='M32 8 L38 26 L56 32 L38 38 L32 56 L26 38 L8 32 L26 26 Z' fill='%23ff2d6f'/%3E%3C/svg%3E">
 <style>
@@ -15,13 +15,13 @@
     --line:rgba(160,107,255,.28);
   }
   *{box-sizing:border-box}
-  html,body{height:100%}
+  html,body{height:100%;overscroll-behavior:none}
   body{
     margin:0;background:var(--ink);color:#e9e6ff;overflow:hidden;
     font-family:"PingFang SC","Hiragino Sans GB",system-ui,-apple-system,"Segoe UI",sans-serif;
     user-select:none;-webkit-user-select:none;
   }
-  #scene{display:block;width:100%;height:100%;cursor:crosshair}
+  #scene{display:block;width:100%;height:100%;height:100dvh;cursor:crosshair;touch-action:none}
 
   /* ---------- HUD ---------- */
   #hud{position:fixed;inset:0;pointer-events:none;opacity:0;transition:opacity .25s}
@@ -144,10 +144,135 @@
   @media (max-width:720px){
     .keys{grid-template-columns:1fr}
     .keys li{white-space:nowrap}
-    #mobileHint{display:block}
     #hpBox{min-width:160px}
     .panel{padding:26px 22px}
   }
+
+  /* ================= mobile / touch ================= */
+  .touchonly{display:none}
+  #touchUI{display:none;position:fixed;inset:0;z-index:6;pointer-events:none}
+  #rotateOverlay{display:none}
+  body.mobile{
+    --safel:max(22px, env(safe-area-inset-left) + 8px);
+    --safer:max(20px, env(safe-area-inset-right) + 8px);
+    --safet:max(14px, env(safe-area-inset-top) + 6px);
+    --safeb:max(18px, env(safe-area-inset-bottom) + 6px);
+    touch-action:none;-webkit-touch-callout:none;
+  }
+  body.mobile #touchUI{display:block}
+  body.mobile .kbonly{display:none!important}
+  body.mobile .keys.kbonly{display:none}
+  body.mobile .keys.touchonly{display:grid;grid-template-columns:1fr}
+  body.mobile span.touchonly{display:inline}
+  body.mobile p.touchonly{display:block}
+  body.mobile #mobileHint{display:none!important}
+  body.mobile #menu .panel{padding:22px 20px}
+  body.mobile #menu h1{margin:6px 0 4px;font-size:32px}
+  body.mobile #menu .tagline{margin-bottom:14px;font-size:13px}
+  body.mobile #menu .keys{margin-bottom:16px;gap:7px}
+  body.mobile #menu .keys li{font-size:12.5px;color:#cfc8ee}
+  body.mobile #menu .hint{margin-top:10px;font-size:11px;line-height:1.55}
+  body.mobile .overlay{padding:14px}
+  body.mobile .panel{padding:18px 18px;border-radius:16px;max-height:calc(100dvh - 20px);overflow-y:auto;-webkit-overflow-scrolling:touch}
+  body.mobile .panel h1{font-size:28px}
+  body.mobile .tagline{font-size:13px;margin-bottom:14px}
+  body.mobile .stat-row{gap:14px;margin:14px 0 16px}
+  body.mobile .btn{padding:12px 22px;min-height:44px}
+
+  /* HUD 缩放约 80%，重排到安全区 */
+  body.mobile .hud-box{padding:6px 10px;border-radius:9px;border-color:rgba(160,107,255,.22)}
+  body.mobile #hpBox{left:var(--safel);top:var(--safet);bottom:auto;min-width:132px}
+  body.mobile #scoreBox{right:var(--safer);top:var(--safet);min-width:104px}
+  body.mobile #ammoBox{left:50%;right:auto;bottom:var(--safeb);transform:translateX(-50%);text-align:center;min-width:96px;padding:5px 12px}
+  body.mobile .big{font-size:19px}
+  body.mobile .label{font-size:8px;letter-spacing:.16em}
+  body.mobile .sub{font-size:9px;line-height:1.35}
+  body.mobile .hp-track{height:6px;margin:5px 0 4px}
+  body.mobile .hp-num{font-size:10px}
+  body.mobile #reloadHint{display:none}
+  body.mobile.reloading #reloadHint{display:block;font-size:9px;color:#ffcf8a;letter-spacing:.08em}
+  body.mobile .weapon-bar{display:none}
+  body.mobile #banner{top:26%;font-size:34px;letter-spacing:.06em}
+  body.mobile #weaponEn{display:none}
+  body.mobile #ammoBox .label{font-size:7.5px;color:#9a92c2}
+  body.mobile .marker{font-size:12px;gap:4px;text-shadow:0 0 8px rgba(34,230,255,.95),0 1px 3px #000}
+  body.mobile .marker i{width:13px;height:13px;border-width:2px}
+  body.mobile #crosshair{width:22px;height:22px}
+
+  #stickZone,#lookZone{position:absolute;top:0;height:100%;touch-action:none}
+  #stickZone{left:0;width:42%;pointer-events:auto}
+  #lookZone{right:0;width:58%;pointer-events:auto}
+  #stickBase{
+    position:absolute;width:118px;height:118px;border-radius:50%;pointer-events:none;
+    border:2px solid rgba(34,230,255,.34);
+    background:radial-gradient(circle,rgba(34,230,255,.10),rgba(10,8,22,.30));
+    box-shadow:0 0 26px -8px rgba(34,230,255,.55), inset 0 0 22px rgba(0,0,0,.4);
+    transform:translate(-50%,-50%);opacity:0;transition:opacity .12s;
+  }
+  #stickBase.on{opacity:1}
+  #stickKnob{
+    position:absolute;left:50%;top:50%;width:56px;height:56px;border-radius:50%;
+    background:radial-gradient(circle at 35% 30%,#fff,rgba(34,230,255,.9) 45%,rgba(130,70,230,.92));
+    transform:translate(-50%,-50%);box-shadow:0 0 20px rgba(34,230,255,.85);
+  }
+  .tbtn{
+    position:absolute;pointer-events:auto;touch-action:none;display:flex;align-items:center;justify-content:center;
+    border-radius:50%;font-family:ui-monospace,Menlo,monospace;font-weight:700;color:#f0edff;
+    background:rgba(12,9,26,.52);border:1.5px solid rgba(160,107,255,.45);
+    backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);
+    text-shadow:0 0 8px rgba(34,230,255,.65);letter-spacing:.06em;
+    transition:background .08s,border-color .08s,transform .08s;
+  }
+  .tbtn.held{border-color:rgba(34,230,255,.9);background:rgba(34,230,255,.22)}
+  .tbtn.on{background:rgba(255,180,80,.24);border-color:rgba(255,180,80,.85);color:#ffe2b8}
+  #btnFire{
+    width:86px;height:86px;right:var(--safer);bottom:var(--safeb);font-size:14px;
+    border-color:rgba(255,45,111,.62);
+    background:radial-gradient(circle,rgba(255,45,111,.30),rgba(12,9,26,.58));
+  }
+  #btnFire.held{background:radial-gradient(circle,rgba(255,45,111,.58),rgba(12,9,26,.62))}
+  #btnReload{width:56px;height:56px;right:calc(var(--safer) + 98px);bottom:var(--safeb);font-size:16px}
+  #btnAds{width:56px;height:56px;right:var(--safer);bottom:calc(var(--safeb) + 98px);font-size:10.5px}
+  #btnSwap{width:56px;height:56px;right:calc(var(--safer) + 98px);bottom:calc(var(--safeb) + 98px);font-size:18px}
+  #btnPause{
+    width:44px;height:44px;left:50%;transform:translateX(-50%);top:var(--safet);
+    font-size:14px;border-radius:12px;
+  }
+  #stickHint{
+    position:absolute;left:var(--safel);bottom:calc(var(--safeb) + 148px);
+    font-family:ui-monospace,Menlo,monospace;font-size:10px;letter-spacing:.12em;color:rgba(201,246,255,.5);
+    pointer-events:none;opacity:0;transition:opacity .4s;
+  }
+  body.mobile.hintOn.playing #stickHint{opacity:1}
+
+  /* 竖屏提示 */
+  body.mobile.portrait #rotateOverlay{
+    display:flex;position:fixed;inset:0;z-index:60;flex-direction:column;
+    align-items:center;justify-content:center;gap:16px;text-align:center;padding:36px;
+    background:radial-gradient(900px 600px at 50% 40%,rgba(60,20,100,.6),rgba(5,3,12,.96));
+    background-color:#05030c;
+    backdrop-filter:blur(10px);
+  }
+  .rot-phone{
+    width:64px;height:104px;border:3px solid var(--cyan);border-radius:12px;
+    box-shadow:0 0 30px rgba(34,230,255,.5), inset 0 0 16px rgba(34,230,255,.18);
+    position:relative;animation:rot 1.8s ease-in-out infinite;
+  }
+  .rot-row{position:relative;width:190px;height:120px;display:flex;align-items:center;justify-content:center}
+  .rot-arrow{
+    position:absolute;right:0;top:50%;transform:translateY(-50%);
+    font-size:28px;color:var(--cyan);text-shadow:0 0 16px rgba(34,230,255,.8);line-height:1;
+  }
+  .rot-phone::after{
+    content:"";position:absolute;left:50%;top:8px;width:16px;height:2px;border-radius:2px;
+    background:rgba(34,230,255,.7);transform:translateX(-50%);
+  }
+  @keyframes rot{
+    0%,22%{transform:rotate(0)}
+    55%,100%{transform:rotate(90deg)}
+  }
+  .rot-title{font-size:20px;font-weight:700;letter-spacing:.04em}
+  .rot-sub{font-family:ui-monospace,Menlo,monospace;font-size:10px;letter-spacing:.3em;color:var(--cyan)}
 </style>
 </head>
 <body>
@@ -186,13 +311,32 @@
   </div>
 </div>
 
+<!-- 触屏控制 -->
+<div id="touchUI">
+  <div id="stickZone"></div>
+  <div id="lookZone"></div>
+  <div id="stickBase"><div id="stickKnob"></div></div>
+  <div id="stickHint">左半屏拖动移动</div>
+  <button class="tbtn" id="btnPause" aria-label="暂停">❚❚</button>
+  <button class="tbtn" id="btnFire" aria-label="射击">FIRE</button>
+  <button class="tbtn" id="btnAds" aria-label="开镜">ADS</button>
+  <button class="tbtn" id="btnReload" aria-label="换弹">R</button>
+  <button class="tbtn" id="btnSwap" aria-label="切换武器">⇄</button>
+</div>
+
+<div id="rotateOverlay">
+  <div class="rot-row"><div class="rot-phone"></div><div class="rot-arrow">↻</div></div>
+  <div class="rot-title">请横屏游玩</div>
+  <div class="rot-sub">ROTATE TO LANDSCAPE</div>
+</div>
+
 <!-- 开始 -->
 <div class="overlay" id="menu">
   <div class="panel">
     <div class="kicker">HARBOR / 雨夜港口</div>
     <h1>HARBOR <span>PORT</span></h1>
     <p class="tagline">黄昏集装箱码头。切断三座中继，然后从撤离圈离开。</p>
-    <ul class="keys">
+    <ul class="keys kbonly">
       <li><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> 移动</li>
       <li><kbd>Shift</kbd> 冲刺</li>
       <li><kbd>空格</kbd> 跳跃</li>
@@ -202,11 +346,20 @@
       <li><kbd>1</kbd><kbd>2</kbd><kbd>3</kbd> 手枪 / 步枪 / 霰弹枪</li>
       <li><kbd>Esc</kbd> 暂停</li>
     </ul>
+    <ul class="keys touchonly">
+      <li>左半屏拖动 · 移动</li>
+      <li>右半屏拖动 · 视角</li>
+      <li>FIRE 按住连射</li>
+      <li>ADS 切换开镜</li>
+      <li>R 换弹 &nbsp; ⇄ 换枪</li>
+    </ul>
     <div class="actions">
       <button class="btn" id="startBtn">进入训练场</button>
-      <span class="sub">建议全屏 · 键鼠游玩</span>
+      <span class="sub kbonly">建议全屏 · 键鼠游玩</span>
+      <span class="sub touchonly">建议横屏游玩</span>
     </div>
-    <p class="hint">点击后会锁定鼠标指针。按 Esc 可以随时暂停。<br>没有血液，命中只有光效与分数。</p>
+    <p class="hint kbonly">点击后会锁定鼠标指针。按 Esc 可以随时暂停。<br>没有血液，命中只有光效与分数。</p>
+    <p class="hint touchonly">双指缩放已禁用，保持横屏。<br>没有血液，命中只有光效与分数。</p>
   </div>
 </div>
 
@@ -293,14 +446,30 @@ const $ = (id) => document.getElementById(id);
 const gameNow = () => (typeof window.__simClock === 'number' ? window.__simClock : performance.now() / 1000);
 
 /* =========================================================
+   1.5 设备探测 / 移动端性能档
+   ========================================================= */
+const IS_TOUCH = (() => {
+  const ua = navigator.userAgent || '';
+  const maxTouch = navigator.maxTouchPoints || 0;
+  const coarse = window.matchMedia?.('(pointer: coarse)')?.matches ?? false;
+  return /iPhone|iPad|iPod|Android|Mobile/i.test(ua) || (maxTouch > 1 && coarse);
+})();
+const MOBILE = IS_TOUCH;
+document.body.classList.toggle('mobile', MOBILE);
+
+const PERF = MOBILE
+  ? { dprCap: 1.5, rain: 300, reflection: 768, bloomStrength: 0.32, bloomRadius: 0.40, dust: 240 }
+  : { dprCap: 1.75, rain: 650, reflection: 1536, bloomStrength: 0.44, bloomRadius: 0.46, dust: 520 };
+
+/* =========================================================
    2. 场景 / 相机 / 渲染器
    ========================================================= */
 const canvas = $('scene');
-const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.75));
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: !MOBILE, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, PERF.dprCap));
 renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.shadowMap.enabled = true;
-renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.shadowMap.type = MOBILE ? THREE.PCFShadowMap : THREE.PCFSoftShadowMap;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.0;
@@ -319,7 +488,7 @@ camera.rotation.order = 'YXZ';
 
 const composer = new EffectComposer(renderer);
 composer.addPass(new RenderPass(scene, camera));
-const bloom = new UnrealBloomPass(new THREE.Vector2(window.innerWidth / 2, window.innerHeight / 2), 0.44, 0.46, 1.3);
+const bloom = new UnrealBloomPass(new THREE.Vector2(window.innerWidth / 2, window.innerHeight / 2), PERF.bloomStrength, PERF.bloomRadius, 1.3);
 composer.addPass(bloom);
 
 const flareU = createFlareUniforms(THREE);
@@ -905,7 +1074,7 @@ lightPool(-15, 15, 7);
 lightPool(15, 15, 7);
 
 /* 雨 */
-const RAIN_COUNT = 650;
+const RAIN_COUNT = PERF.rain;
 const rainGeo = new THREE.BufferGeometry();
 const rainPos = new Float32Array(RAIN_COUNT * 6);
 const rainSpeed = new Float32Array(RAIN_COUNT);
@@ -947,9 +1116,17 @@ const craneColliders = harborProps.colliders
 /* 太阳/空气感由 atmosphere.js 接管（天空穹顶、体积光、尘埃、远山、眩光） */
 
 /* 湿地面（模块） */
-const wet = createWetGround({ THREE, scene, size: CFG.arena * 2 + 12, base: false });
+const wet = createWetGround({ THREE, scene, size: CFG.arena * 2 + 12, base: false, reflectionResolution: PERF.reflection });
 scene.add(wet.mesh);
 window.__wet = wet;
+const PERF_INFO = {
+  mobile: MOBILE,
+  dprCap: PERF.dprCap,
+  rain: RAIN_COUNT,
+  reflection: PERF.reflection,
+  bloom: PERF.bloomStrength,
+  shadow: sun.shadow.mapSize.x,
+};
 wet.excludeFromReflection(rain);
 
 /* 碰撞体集合：轴对齐盒 */
@@ -2453,6 +2630,7 @@ window.addEventListener('keyup', (e) => { keys[e.code] = false; });
 
 window.addEventListener('contextmenu', (e) => e.preventDefault());
 window.addEventListener('mousedown', (e) => {
+  if (MOBILE) return; // 触屏走独立的 touch 通道
   if (e.button === 2 && state === 'playing') { ads = true; }
   if (e.button === 0 && state === 'playing') {
     firing = true;
@@ -2460,12 +2638,14 @@ window.addEventListener('mousedown', (e) => {
   }
 });
 window.addEventListener('mouseup', (e) => {
+  if (MOBILE) return;
   if (e.button === 0) firing = false;
   if (e.button === 2) ads = false;
 });
 
 const mouse = { dx: 0, dy: 0 };
 window.addEventListener('mousemove', (e) => {
+  if (MOBILE) return;
   if (document.pointerLockElement === canvas && state === 'playing') {
     mouse.dx += e.movementX;
     mouse.dy += e.movementY;
@@ -2473,11 +2653,188 @@ window.addEventListener('mousemove', (e) => {
 });
 
 document.addEventListener('pointerlockchange', () => {
-  if (document.pointerLockElement !== canvas && state === 'playing') pauseGame();
+  if (!MOBILE && document.pointerLockElement !== canvas && state === 'playing') pauseGame();
 });
 document.addEventListener('visibilitychange', () => {
   if (document.hidden && state === 'playing') pauseGame();
 });
+
+/* ---------------- 触屏输入：左摇杆 + 右视角 + 按钮 ---------------- */
+const touchMove = { active: false, mx: 0, my: 0, mag: 0 };
+let stickTouchId = null;
+let lookTouchId = null;
+let hintTimer = 0;
+const lookAt = new Map();
+const stickVec = { x: 0, y: 0 };
+let stickOrigin = { x: 0, y: 0 };
+
+function resetTouchInput() {
+  stickTouchId = null;
+  lookTouchId = null;
+  lookAt.clear();
+  touchMove.active = false;
+  touchMove.mx = 0; touchMove.my = 0; touchMove.mag = 0;
+  $('stickBase')?.classList.remove('on');
+  const knob = $('stickKnob');
+  if (knob) knob.style.transform = 'translate(-50%,-50%)';
+}
+
+function setupTouchControls() {
+  if (!MOBILE) return;
+  const zone = $('stickZone');
+  const base = $('stickBase');
+  const knob = $('stickKnob');
+  const look = $('lookZone');
+  const RADIUS = 46;
+  const DEAD = 7;
+
+  const placeStick = (x, y) => {
+    stickOrigin.x = x;
+    stickOrigin.y = y;
+    base.style.left = x + 'px';
+    base.style.top = y + 'px';
+  };
+
+  zone.addEventListener('touchstart', (e) => {
+    e.preventDefault();
+    if (stickTouchId !== null) return;
+    const t = e.changedTouches[0];
+    stickTouchId = t.identifier;
+    placeStick(t.clientX, t.clientY);
+    base.classList.add('on');
+    knob.style.transform = 'translate(-50%,-50%)';
+    stickVec.x = 0; stickVec.y = 0;
+    touchMove.active = true;
+    touchMove.mx = 0; touchMove.my = 0; touchMove.mag = 0;
+    document.body.classList.remove('hintOn');
+  }, { passive: false });
+
+  zone.addEventListener('touchmove', (e) => {
+    e.preventDefault();
+    for (const t of e.changedTouches) {
+      if (t.identifier !== stickTouchId) continue;
+      let dx = t.clientX - stickOrigin.x;
+      let dy = t.clientY - stickOrigin.y;
+      const len = Math.hypot(dx, dy);
+      const over = Math.max(0, len - DEAD);
+      const norm = Math.min(1, over / (RADIUS - DEAD));
+      const nx = len > 0.0001 ? dx / len : 0;
+      const ny = len > 0.0001 ? dy / len : 0;
+      stickVec.x = nx * norm;
+      stickVec.y = ny * norm;
+      touchMove.mx = stickVec.x;
+      touchMove.my = -stickVec.y; // 向上推 = 前进
+      touchMove.mag = norm;
+      const visual = Math.min(len, RADIUS - 8);
+      knob.style.transform = `translate(calc(-50% + ${nx * visual}px), calc(-50% + ${ny * visual}px))`;
+    }
+  }, { passive: false });
+
+  const endStick = (e) => {
+    for (const t of e.changedTouches) {
+      if (t.identifier !== stickTouchId) continue;
+      stickTouchId = null;
+      base.classList.remove('on');
+      knob.style.transform = 'translate(-50%,-50%)';
+      touchMove.active = false;
+      touchMove.mx = 0; touchMove.my = 0; touchMove.mag = 0;
+    }
+  };
+  zone.addEventListener('touchend', endStick);
+  zone.addEventListener('touchcancel', endStick);
+
+  /* 右半屏拖动视角（多指只认第一根落在右侧的手指） */
+  look.addEventListener('touchstart', (e) => {
+    e.preventDefault();
+    for (const t of e.changedTouches) {
+      if (lookTouchId === null) lookTouchId = t.identifier;
+      if (t.identifier === lookTouchId) lookAt.set(t.identifier, { x: t.clientX, y: t.clientY });
+    }
+  }, { passive: false });
+
+  look.addEventListener('touchmove', (e) => {
+    e.preventDefault();
+    for (const t of e.changedTouches) {
+      const prev = lookAt.get(t.identifier);
+      if (!prev) continue;
+      mouse.dx += (t.clientX - prev.x) * 1.0;
+      mouse.dy += (t.clientY - prev.y) * 1.0;
+      prev.x = t.clientX;
+      prev.y = t.clientY;
+    }
+  }, { passive: false });
+
+  const endLook = (e) => {
+    for (const t of e.changedTouches) {
+      lookAt.delete(t.identifier);
+      if (t.identifier === lookTouchId) lookTouchId = null;
+    }
+  };
+  look.addEventListener('touchend', endLook);
+  look.addEventListener('touchcancel', endLook);
+
+  /* 按钮：touchstart/end 独立于鼠标事件 */
+  const hold = (el, onDown, onUp) => {
+    let held = false;
+    el.addEventListener('touchstart', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (held) return;
+      held = true;
+      el.classList.add('held');
+      onDown();
+    }, { passive: false });
+    const up = (e) => {
+      if (!held) return;
+      e.preventDefault();
+      held = false;
+      el.classList.remove('held');
+      onUp?.();
+    };
+    el.addEventListener('touchend', up, { passive: false });
+    el.addEventListener('touchcancel', up, { passive: false });
+  };
+
+  hold($('btnFire'), () => {
+    if (state !== 'playing') return;
+    firing = true;
+    tryShoot();
+  }, () => { firing = false; });
+
+  hold($('btnAds'), () => {
+    if (state !== 'playing') return;
+    ads = !ads;
+    $('btnAds').classList.toggle('on', ads);
+    audio.click();
+  });
+
+  hold($('btnReload'), () => {
+    if (state === 'playing') reload();
+  });
+
+  hold($('btnSwap'), () => {
+    if (state === 'playing') switchWeapon((currentWeapon + 1) % WEAPONS.length);
+  });
+
+  hold($('btnPause'), () => {
+    if (state === 'playing') pauseGame();
+  });
+
+  /* 阻止滚动 / 双指缩放 / 长按菜单 */
+  document.addEventListener('touchmove', (e) => {
+    if (e.touches.length > 1) { e.preventDefault(); return; }
+    if (!e.target.closest('.panel')) e.preventDefault();
+  }, { passive: false });
+  document.addEventListener('gesturestart', (e) => e.preventDefault());
+  document.addEventListener('gesturechange', (e) => e.preventDefault());
+  let lastTap = 0;
+  document.addEventListener('touchend', (e) => {
+    const now = performance.now();
+    if (now - lastTap < 280) e.preventDefault();
+    lastTap = now;
+  }, { passive: false });
+}
+setupTouchControls();
 
 /* =========================================================
    6. 玩家
@@ -2509,6 +2866,8 @@ let reloading = false;
 let reloadTimer = 0;
 let lastShot = 0;
 let gunKick = 0;
+let stepAccum = 0;
+let stepFoot = 0;
 
 function resetPlayer() {
   player.pos.set(0, CFG.player.eye, 0);
@@ -2523,6 +2882,7 @@ function resetPlayer() {
   ammo = WEAPONS[0].mag;
   reloading = false;
   reloadTimer = 0;
+  stepAccum = 0;
   applyWeaponLook();
 }
 
@@ -2566,9 +2926,15 @@ function updatePlayer(dt) {
   if (keys['KeyS'] || keys['ArrowDown']) wish.sub(forward);
   if (keys['KeyD'] || keys['ArrowRight']) wish.add(right);
   if (keys['KeyA'] || keys['ArrowLeft']) wish.sub(right);
-  if (wish.lengthSq() > 0) wish.normalize();
+  if (touchMove.active && touchMove.mag > 0) {
+    wish.addScaledVector(forward, touchMove.my * touchMove.mag);
+    wish.addScaledVector(right, touchMove.mx * touchMove.mag);
+  }
+  if (wish.lengthSq() > 1.0001) wish.normalize();
 
-  const sprinting = (keys['ShiftLeft'] || keys['ShiftRight']) && wish.lengthSq() > 0 && !crouch && !ads;
+  const sprinting = ((keys['ShiftLeft'] || keys['ShiftRight']) ||
+    (MOBILE && touchMove.active && touchMove.mag > 0.94)) &&
+    wish.lengthSq() > 0 && !crouch && !ads;
   let targetSpeed = sprinting ? CFG.player.sprint : CFG.player.speed;
   if (crouch) targetSpeed *= 0.48;
   if (ads) targetSpeed *= 0.62;
@@ -2598,6 +2964,8 @@ function updatePlayer(dt) {
   else player.vel.z = 0;
 
   // 垂直
+  const wasGround = player.onGround;
+  const fallSpeed = player.vel.y;
   player.pos.y += player.vel.y * dt;
   const feetY = player.pos.y - CFG.player.eye;
   const ground = groundHeightAt(player.pos.x, player.pos.z, player.pos.y);
@@ -2605,6 +2973,7 @@ function updatePlayer(dt) {
     player.pos.y = ground + CFG.player.eye;
     player.vel.y = 0;
     player.onGround = true;
+    if (!wasGround && fallSpeed < -3.0) audio.land(Math.min(1, -fallSpeed / 9));
   } else {
     player.onGround = false;
   }
@@ -2616,6 +2985,25 @@ function updatePlayer(dt) {
 
   // 蹲伏过渡
   crouchK += ((crouch ? 1 : 0) - crouchK) * Math.min(1, dt * 10);
+
+  // 脚步声：按实际位移触发（节奏随速度变化）
+  const hspeed = Math.hypot(player.vel.x, player.vel.z);
+  if (player.onGround && state === 'playing' && hspeed > 0.9) {
+    stepAccum += hspeed * dt;
+    const stride = 1.05 + hspeed * 0.135;
+    if (stepAccum >= stride) {
+      stepAccum = 0;
+      stepFoot ^= 1;
+      audio.step({
+        sprint: hspeed > CFG.player.sprint * 0.82,
+        crouch,
+        pan: stepFoot ? 0.14 : -0.14,
+        amp: 0.85 + Math.random() * 0.3,
+      });
+    }
+  } else if (!player.onGround) {
+    stepAccum = 0;
+  }
 
   // 相机跟随（蹲下时压低视点）
   if (!debugCam) {
@@ -2653,7 +3041,7 @@ function updatePlayer(dt) {
 function damageRelay(r, dmg) {
   r.hp -= dmg;
   flashCrosshair();
-  audio.hit();
+  audio.hit('metal', r.group.position);
   if (r.hp <= 0 && r.alive) {
     r.alive = false;
     r.beacon.intensity = 0;
@@ -2718,6 +3106,34 @@ function wallHitDistance(origin, dir) {
   return best;
 }
 
+/* 触屏腰射辅助瞄准：只吸附视野中心 8° 内、无遮挡的敌人，
+   以「角度 + 距离」加权，最大只修正 55% 的偏角（可在 __game.aimAssist 调弱/关闭）。 */
+const AIM_ASSIST = { enabled: MOBILE, maxAngleDeg: 8, strength: 0.55 };
+function aimAssistDir(dir, origin) {
+  if (!AIM_ASSIST.enabled || ads || AIM_ASSIST.strength <= 0) return dir;
+  const maxAng = AIM_ASSIST.maxAngleDeg * Math.PI / 180;
+  let best = null;
+  let bestScore = 0;
+  for (const e of enemies) {
+    if (!e.alive) continue;
+    const ET = ENEMY_TYPES[e.type] || ENEMY_TYPES.rifle;
+    const center = e.mesh.position.clone().add(new THREE.Vector3(0, ET.hitY, 0));
+    const to = center.sub(origin);
+    const dist = to.length();
+    if (dist < 0.5 || dist > 55) continue;
+    to.multiplyScalar(1 / dist);
+    const ang = Math.acos(Math.max(-1, Math.min(1, dir.dot(to))));
+    if (ang > maxAng) continue;
+    // 中间有墙就不吸附，避免“隔墙锁人”
+    if (wallHitDistance(origin, to) < dist - ET.hitR) continue;
+    const score = (1 - ang / maxAng) * (1 - Math.min(0.55, dist / 90));
+    if (score > bestScore) { bestScore = score; best = to; }
+  }
+  if (!best) return dir;
+  const k = Math.min(0.55, AIM_ASSIST.strength * bestScore);
+  return dir.clone().lerp(best, k).normalize();
+}
+
 function switchWeapon(index) {
   if (index === currentWeapon || reloading) return;
   ammoByWeapon[currentWeapon] = ammo;
@@ -2738,7 +3154,7 @@ function reload() {
   if (reloading || ammo === w.mag) return;
   reloading = true;
   reloadTimer = w.reload || 0.9;
-  audio.reload();
+  audio.reload(currentWeapon);
   updateHUD();
 }
 
@@ -2783,8 +3199,9 @@ function tryShoot() {
     d.y += (Math.random() - 0.5) * sp;
     d.z += (Math.random() - 0.5) * sp;
     d.normalize();
+    const aim = aimAssistDir(d, camera.position);
 
-    const wallDist = wallHitDistance(camera.position, d);
+    const wallDist = wallHitDistance(camera.position, aim);
     let hitEnemy = null;
     let hitRelay = null;
     let hitDist = wallDist;
@@ -2793,9 +3210,9 @@ function tryShoot() {
       if (!r.alive) continue;
       const center = r.group.position.clone().add(new THREE.Vector3(0, 1.8, 0));
       const to = center.clone().sub(camera.position);
-      const proj = to.dot(d);
+      const proj = to.dot(aim);
       if (proj < 0) continue;
-      const closest = camera.position.clone().addScaledVector(d, proj);
+      const closest = camera.position.clone().addScaledVector(aim, proj);
       if (closest.distanceTo(center) < 1.0 && proj < hitDist) {
         hitDist = proj;
         hitRelay = r;
@@ -2808,21 +3225,35 @@ function tryShoot() {
       const ET = ENEMY_TYPES[e.type] || ENEMY_TYPES.rifle;
       const center = e.mesh.position.clone().add(new THREE.Vector3(0, ET.hitY, 0));
       const to = center.clone().sub(camera.position);
-      const proj = to.dot(d);
+      const proj = to.dot(aim);
       if (proj < 0) continue;
-      const closest = camera.position.clone().addScaledVector(d, proj);
+      const closest = camera.position.clone().addScaledVector(aim, proj);
       if (closest.distanceTo(center) < ET.hitR && proj < hitDist) {
         hitDist = proj;
         hitEnemy = e;
       }
     }
 
-    const end = camera.position.clone().addScaledVector(d, Math.min(hitDist, 120));
+    const end = camera.position.clone().addScaledVector(aim, Math.min(hitDist, 120));
 
     if (hitRelay) damageRelay(hitRelay, w.dmg);
     else if (hitEnemy) damageEnemy(hitEnemy, w.dmg);
     if (p < 3) spawnTracer(muzzle, end, w.tracer);
     if (p === 0) spawnSpark(end, (hitEnemy || hitRelay) ? 0xffd2e6 : w.tracer);
+
+    // 弹着音：金属箱体 / 地面（每个弹丸只响一次，取第一发）
+    // 命中中继时 damageRelay 已经给了金属声，这里不重复叠
+    if (p === 0) {
+      if (!hitRelay && !hitEnemy) {
+        if (wallDist < 119) audio.impactMetal(end);
+        else if (d.y < -0.02) {
+          const gt = -camera.position.y / d.y;
+          if (gt > 0.5 && gt < 120) {
+            audio.impactGround(camera.position.clone().addScaledVector(d, gt));
+          }
+        }
+      }
+    }
   }
 
   muzzleFlash = 0.06;
@@ -3038,7 +3469,7 @@ function damageEnemy(enemy, dmg) {
   enemy.hp -= dmg;
   enemy.flash = 0.16;
   flashCrosshair();
-  audio.hit();
+  audio.hit('flesh', enemy.mesh.position);
   if (enemy.hp <= 0 && enemy.alive) killEnemy(enemy);
 }
 
@@ -3062,7 +3493,7 @@ function killEnemy(enemy) {
   deathFlash.color.setHex(T.orb);
   // 保留尸体做倒下 + 淡出
   for (const m of enemy.mats.all) { m.transparent = true; m.depthWrite = false; }
-  audio.kill();
+  audio.kill(p);
 }
 
 function updateEnemies(dt) {
@@ -3224,7 +3655,7 @@ function fireOrb(origin, dir, opts = {}) {
   slot.dmg = opts.dmg ?? 8;
   slot.life = 0;
   slot.maxLife = 4;
-  audio.enemyShoot();
+  audio.enemyShoot(origin);
 }
 
 function updateOrbs(dt) {
@@ -3271,13 +3702,31 @@ let victory = false;
 
 /* 指针锁定：无头/无焦点环境会 reject，吞掉避免控制台报错 */
 function requestLock() {
+  if (MOBILE) return; // iOS 不支持 pointer lock，触屏也不需要
   try {
     const p = canvas.requestPointerLock?.();
     if (p && typeof p.catch === 'function') p.catch(() => {});
   } catch (e) { /* ignore */ }
 }
+function releaseLock() {
+  if (MOBILE) return;
+  document.exitPointerLock?.();
+}
+
+/* 安卓 Chrome 可尝试锁横屏；iOS Safari 不支持时静默失败，由竖屏遮罩兜底 */
+function tryLockLandscape() {
+  if (!MOBILE) return;
+  try {
+    const p = screen.orientation?.lock?.('landscape');
+    if (p && typeof p.catch === 'function') p.catch(() => {});
+  } catch (e) { /* ignore */ }
+}
 
 function startGame(forceNoLock = false) {
+  firing = false;
+  ads = false;
+  $('btnAds')?.classList.remove('on');
+  resetTouchInput();
   resetPlayer();
   enemies.forEach(e => scene.remove(e.mesh));
   enemies.length = 0;
@@ -3312,9 +3761,16 @@ function startGame(forceNoLock = false) {
   $('pause').classList.add('hidden');
   $('over').classList.add('hidden');
   $('hud').classList.add('on');
+  document.body.classList.add('playing');
+  if (MOBILE) {
+    document.body.classList.add('hintOn');
+    clearTimeout(hintTimer);
+    hintTimer = setTimeout(() => document.body.classList.remove('hintOn'), 7000);
+  }
   updateHUD();
   banner('WAVE 1', 1.4);
   audio.init();
+  tryLockLandscape();
 
   if (!forceNoLock) {
     requestLock();
@@ -3325,15 +3781,20 @@ function pauseGame() {
   if (state !== 'playing') return;
   state = 'paused';
   firing = false;
+  ads = false;
+  resetTouchInput();
+  $('btnAds')?.classList.remove('on');
+  document.body.classList.remove('playing');
   $('pauseScore').textContent = String(score);
   $('pauseWave').textContent = String(wave);
   $('pause').classList.remove('hidden');
-  document.exitPointerLock?.();
+  releaseLock();
 }
 
 function resumeGame() {
   $('pause').classList.add('hidden');
   state = 'playing';
+  document.body.classList.add('playing');
   audio.init();
   requestLock();
 }
@@ -3344,7 +3805,11 @@ function gameOver() {
   $('overTagline').textContent = '机体离线。再来一轮？';
   state = 'over';
   firing = false;
-  document.exitPointerLock?.();
+  ads = false;
+  $('btnAds')?.classList.remove('on');
+  resetTouchInput();
+  document.body.classList.remove('playing');
+  releaseLock();
   $('overScore').textContent = String(score);
   $('overWave').textContent = String(wave);
   $('over').classList.remove('hidden');
@@ -3379,7 +3844,11 @@ function winGame() {
   $('overTitle').textContent = '任务完成';
   $('overTagline').textContent = '三个中继已切断，你撤出来了。';
   state = 'over';
-  document.exitPointerLock?.();
+  ads = false;
+  $('btnAds')?.classList.remove('on');
+  resetTouchInput();
+  document.body.classList.remove('playing');
+  releaseLock();
   $('overScore').textContent = String(score);
   $('overWave').textContent = String(wave);
   $('over').classList.remove('hidden');
@@ -3437,7 +3906,10 @@ function updateHUD() {
   $('weaponEn').textContent = w.en;
   $('ammoNum').textContent = reloading ? '--' : String(ammo);
   $('ammoMag').textContent = ' / ' + w.mag;
-  $('reloadHint').textContent = reloading ? '换弹中…' : (ammo === 0 ? '按 R 换弹' : '按 R 换弹');
+  $('reloadHint').textContent = MOBILE
+    ? (reloading ? '换弹中…' : '点击 R 换弹')
+    : (reloading ? '换弹中…' : '按 R 换弹');
+  document.body.classList.toggle('reloading', reloading);
   $('scoreNum').textContent = String(score);
   $('relayNum').textContent = String(relaysDown);
   $('waveNum').textContent = String(wave);
@@ -3451,8 +3923,16 @@ function updateHUD() {
     if (v.z > 1 || v.z < -1) { el.classList.add('off'); return; }
     const rawX = (v.x * 0.5 + 0.5) * window.innerWidth;
     const rawY = (-v.y * 0.5 + 0.5) * window.innerHeight;
-    const sx = Math.max(36, Math.min(window.innerWidth - 36, rawX));
-    const sy = Math.max(48, Math.min(window.innerHeight - 120, rawY));
+    const padX = MOBILE ? 44 : 36;
+    const padTop = MOBILE ? 64 : 48;
+    const padBottom = MOBILE ? 96 : 120;
+    let sx = Math.max(padX, Math.min(window.innerWidth - padX, rawX));
+    let sy = Math.max(padTop, Math.min(window.innerHeight - padBottom, rawY));
+    // 移动端让标记避开左上 VITALS / 右上 SCORE 面板
+    if (MOBILE && sy < 102) {
+      if (sx < 230) sy = 104;
+      else if (sx > window.innerWidth - 175) sy = 104;
+    }
     const dist = camera.position.distanceTo(r.group.position);
     el.style.left = sx + 'px';
     el.style.top = sy + 'px';
@@ -3460,9 +3940,11 @@ function updateHUD() {
     el.classList.remove('off');
   });
 
-  document.querySelectorAll('#weaponBar .slot').forEach((el) => {
-    el.classList.toggle('active', Number(el.dataset.slot) === currentWeapon);
-  });
+  if (!MOBILE) {
+    document.querySelectorAll('#weaponBar .slot').forEach((el) => {
+      el.classList.toggle('active', Number(el.dataset.slot) === currentWeapon);
+    });
+  }
   lowVignette.style.opacity = player.hp < 30 ? '0.4' : '0';
 }
 
@@ -3515,76 +3997,730 @@ function flashDamage() {
 }
 
 /* =========================================================
-   10. WebAudio 合成音效
+   10. WebAudio 合成音效（全程序化，无外部音频文件）
    ========================================================= */
 const audio = (() => {
   let ctx = null;
-  let master = null;
+  let comp = null, limiter = null;
+  let sfx = null, amb = null, verb = null, verbSend = null;
+  let analyser = null, probeBuf = null;
+  let peakAnalyser = null, peakBuf = null;
+  let sfxProbe = null, sfxProbeBuf = null;
+  let masterOut = null, mediaDest = null, recorder = null, recChunks = [];
+  let noiseBuf = null, brownBuf = null;
+  let ambNodes = null, ambNext = 0, duckUntil = 0;
+  const AMB_BASE = 0.30;
+  let muted = false;
+  let meterTimer = null;
+  let wetSample = null;
 
-  function init() {
-    if (ctx) { if (ctx.state === 'suspended') ctx.resume(); return; }
-    const AC = window.AudioContext || window.webkitAudioContext;
-    if (!AC) return;
-    ctx = new AC();
-    master = ctx.createGain();
-    master.gain.value = 0.22;
-    master.connect(ctx.destination);
+  const stats = {
+    ok: false, ctxState: 'none', sampleRate: 0,
+    voices: 0, shots: 0, steps: 0, impacts: 0, ambEvents: 0,
+    rms: 0, peak: 0, peakHold: 0, errors: [],
+  };
+  const MAX_VOICES = 72;
+
+  function fail(name, e) {
+    const msg = name + ': ' + ((e && e.message) || e);
+    stats.errors.push(msg);
+    if (stats.errors.length > 24) stats.errors.shift();
+  }
+  function guard(name, fn) { try { fn(); } catch (e) { fail(name, e); } }
+
+  function makeNoise(len, brown) {
+    const n = Math.floor(ctx.sampleRate * len);
+    const b = ctx.createBuffer(1, n, ctx.sampleRate);
+    const d = b.getChannelData(0);
+    let last = 0;
+    for (let i = 0; i < n; i++) {
+      const w = Math.random() * 2 - 1;
+      if (brown) { last = (last + 0.02 * w) / 1.02; d[i] = last * 3.2; }
+      else d[i] = w;
+    }
+    return b;
   }
 
-  function env(node, attack, decay, peak = 1) {
+  /* 港口空间：1.9s 指数衰减噪声脉冲响应（程序化，无外部文件） */
+  function makeImpulse(dur, decay) {
+    const n = Math.floor(ctx.sampleRate * dur);
+    const b = ctx.createBuffer(2, n, ctx.sampleRate);
+    for (let ch = 0; ch < 2; ch++) {
+      const d = b.getChannelData(ch);
+      for (let i = 0; i < n; i++) {
+        const t = i / n;
+        const pre = t < 0.006 ? t / 0.006 : 1;           // 10ms 预延迟淡入
+        d[i] = (Math.random() * 2 - 1) * Math.pow(1 - t, decay) * pre * (ch ? 0.92 : 1);
+      }
+    }
+    return b;
+  }
+
+  /* 从湿地面宏遮罩（canvas）采样世界坐标的湿度：脚步/弹着区分干混凝土与湿沥青 */
+  function initWetSample() {
+    try {
+      const tex = wet && wet.reflector && wet.reflector.material && wet.reflector.material.uniforms.uWetMask.value;
+      const src = tex && tex.image;
+      if (!src || !src.width) return;
+      const S = 128;
+      const c = document.createElement('canvas');
+      c.width = c.height = S;
+      const g = c.getContext('2d', { willReadFrequently: true });
+      g.drawImage(src, 0, 0, S, S);
+      wetSample = { data: g.getImageData(0, 0, S, S).data, S, size: wet.size };
+    } catch (e) { /* 可选增强，失败则退回随机 */ }
+  }
+
+  function wetnessAt(x, z) {
+    if (!wetSample) return 0.45;
+    const { data, S, size } = wetSample;
+    const u = Math.max(0, Math.min(0.999, x / size + 0.5));
+    const v = Math.max(0, Math.min(0.999, 0.5 - z / size));
+    const i = (Math.floor(v * S) * S + Math.floor(u * S)) * 4;
+    return Math.max(0, Math.min(1, (data[i] / 255 - 0.22) / 0.55));
+  }
+
+  function init() {
+    if (ctx) {
+      if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+      return;
+    }
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) { stats.errors.push('AudioContext unavailable'); return; }
+      ctx = new AC({ latencyHint: 'interactive' });
+
+      sfx = ctx.createGain(); sfx.gain.value = 1.15;
+      amb = ctx.createGain(); amb.gain.value = 0.0001;
+
+      // 总线路由：sfx/amb → 总线压缩 → 限幅 → 分析器 → 输出
+      comp = ctx.createDynamicsCompressor();
+      comp.threshold.value = -9; comp.knee.value = 10; comp.ratio.value = 3;
+      comp.attack.value = 0.005; comp.release.value = 0.20;
+      limiter = ctx.createDynamicsCompressor();
+      limiter.threshold.value = -2.5; limiter.knee.value = 0; limiter.ratio.value = 20;
+      limiter.attack.value = 0.001; limiter.release.value = 0.08;
+
+      sfx.connect(comp);
+      amb.connect(comp);
+      sfxProbe = ctx.createAnalyser();
+      sfxProbe.fftSize = 32768;
+      sfxProbeBuf = new Float32Array(sfxProbe.fftSize);
+      sfx.connect(sfxProbe);
+      const makeup = ctx.createGain();
+      makeup.gain.value = 1.22;
+      comp.connect(makeup);
+      makeup.connect(limiter);
+
+      verb = ctx.createConvolver();
+      verb.buffer = makeImpulse(1.9, 3.4);
+      verbSend = ctx.createGain(); verbSend.gain.value = 0.55;
+      sfx.connect(verbSend); verbSend.connect(verb); verb.connect(makeup);
+
+      analyser = ctx.createAnalyser();
+      analyser.fftSize = 1024;
+      analyser.smoothingTimeConstant = 0.3;
+      probeBuf = new Float32Array(analyser.fftSize);
+      // 软削波：DynamicsCompressor 不是砖墙限幅，用 tanh 曲线兜底保证输出 <= 0.97
+      const shaper = ctx.createWaveShaper();
+      const SN = 2048;
+      const curve = new Float32Array(SN);
+      // 输出上限 0.80：4× 过采样重建会带来少量振铃，留足余量避免真正削波
+      const norm = Math.tanh(1.7);
+      for (let i = 0; i < SN; i++) {
+        const x = (i / (SN - 1)) * 2 - 1;
+        curve[i] = 0.80 * Math.tanh(1.7 * x) / norm;
+      }
+      shaper.curve = curve;
+      shaper.oversample = '4x';
+      limiter.connect(shaper);
+      shaper.connect(analyser);
+      analyser.connect(ctx.destination);
+
+      // 大窗口分析器（32768 samples ≈ 683ms）：即使 JS 定时器被节流，
+      // 射击后一次性读取也能覆盖整个枪声瞬态，用于自动化测峰值。
+      peakAnalyser = ctx.createAnalyser();
+      peakAnalyser.fftSize = 32768;
+      peakBuf = new Float32Array(peakAnalyser.fftSize);
+      shaper.connect(peakAnalyser);
+
+      // 自动化录音：把最终输出接到 MediaStream，可用 ffmpeg 验证真实电平
+      masterOut = shaper;
+      startMeter();
+
+      noiseBuf = makeNoise(2.6, false);
+      brownBuf = makeNoise(3.2, true);
+      initWetSample();
+
+      ctx.onstatechange = () => { stats.ctxState = ctx.state; };
+      stats.ok = true;
+      stats.ctxState = ctx.state;
+      stats.sampleRate = ctx.sampleRate;
+      startAmbience();
+      if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+    } catch (e) {
+      stats.ok = false;
+      fail('init', e);
+    }
+  }
+
+  function track(node) {
+    stats.voices++;
+    try {
+      node.addEventListener('ended', () => { stats.voices = Math.max(0, stats.voices - 1); }, { once: true });
+    } catch (e) { /* ignore */ }
+  }
+
+  /* 电平表独立于 rAF 采样：软件渲染帧率极低时也能抓到枪声峰值 */
+  function startMeter() {
+    if (meterTimer || !analyser) return;
+    meterTimer = setInterval(() => {
+      if (!analyser || !probeBuf) return;
+      analyser.getFloatTimeDomainData(probeBuf);
+      let sum = 0, pk = 0;
+      for (let i = 0; i < probeBuf.length; i++) {
+        const v = probeBuf[i];
+        sum += v * v;
+        const a = v < 0 ? -v : v;
+        if (a > pk) pk = a;
+      }
+      const rms = Math.sqrt(sum / probeBuf.length);
+      stats.rms = stats.rms * 0.80 + rms * 0.20;
+      stats.peak = Math.max(pk, stats.peak * 0.97);
+      stats.peakHold = Math.max(stats.peakHold, pk);
+      samplePeak();
+    }, 40);
+  }
+
+  function samplePeak() {
+    if (!peakAnalyser || !peakBuf) return 0;
+    peakAnalyser.getFloatTimeDomainData(peakBuf);
+    let pk = 0;
+    for (let i = 0; i < peakBuf.length; i++) {
+      const a = Math.abs(peakBuf[i]);
+      if (a > pk) pk = a;
+    }
+    stats.peakHold = Math.max(stats.peakHold, pk);
+    return pk;
+  }
+
+  function env(t, peak, attack, decay) {
     const g = ctx.createGain();
-    const t = ctx.currentTime;
+    const p = Math.max(0.0004, peak);
+    const a = Math.max(0.001, attack);
     g.gain.setValueAtTime(0.0001, t);
-    g.gain.exponentialRampToValueAtTime(peak, t + attack);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + attack + decay);
-    node.connect(g);
-    g.connect(master);
+    g.gain.exponentialRampToValueAtTime(p, t + a);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + a + Math.max(0.01, decay));
     return g;
   }
 
-  function noise(duration, filterFreq, peak = 0.6) {
-    if (window.__muteAudio) return;
-    const size = Math.floor(ctx.sampleRate * duration);
-    const buffer = ctx.createBuffer(1, size, ctx.sampleRate);
-    const data = buffer.getChannelData(0);
-    for (let i = 0; i < size; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / size);
-    const src = ctx.createBufferSource();
-    src.buffer = buffer;
-    const filter = ctx.createBiquadFilter();
-    filter.type = 'bandpass';
-    filter.frequency.value = filterFreq;
-    src.connect(filter);
-    env(filter, 0.005, duration, peak);
-    src.start();
+  function route(node, pan, verbMix) {
+    let tail = node;
+    if (pan && Math.abs(pan) > 0.01) {
+      const p = ctx.createStereoPanner();
+      p.pan.value = Math.max(-1, Math.min(1, pan));
+      tail.connect(p);
+      tail = p;
+    }
+    tail.connect(sfx);
+    if (verbMix > 0.001) {
+      const s = ctx.createGain();
+      s.gain.value = Math.min(1, verbMix) * 0.6;
+      tail.connect(s);
+      s.connect(verb);
+    }
   }
 
-  function tone(freq, duration, type = 'sine', peak = 0.4, slideTo = null) {
-    if (window.__muteAudio) return;
+  /* 噪声打击：带滤波扫频与包络 */
+  function N(o = {}) {
+    if (!ctx) return;
+    const dur = Math.max(0.012, o.dur || 0.1);
+    const t = ctx.currentTime + (o.delay || 0);
+    const src = ctx.createBufferSource();
+    src.buffer = o.brown ? brownBuf : noiseBuf;
+    src.playbackRate.value = o.rate || (0.94 + Math.random() * 0.12);
+    const maxOff = Math.max(0.005, src.buffer.duration - dur * src.playbackRate.value - 0.05);
+    const off = Math.random() * maxOff;
+
+    const f = ctx.createBiquadFilter();
+    f.type = o.type || 'bandpass';
+    f.frequency.setValueAtTime(Math.max(20, o.freq || 1200), t);
+    if (o.freqEnd) {
+      f.frequency.exponentialRampToValueAtTime(Math.max(20, o.freqEnd), t + Math.max(0.008, o.sweep || dur));
+    }
+    f.Q.value = o.Q === undefined ? 1 : o.Q;
+
+    const g = env(t, o.amp === undefined ? 0.3 : o.amp, o.attack === undefined ? 0.002 : o.attack,
+      Math.max(0.01, dur - (o.attack === undefined ? 0.002 : o.attack)));
+    src.connect(f); f.connect(g);
+    route(g, o.pan || 0, o.verb || 0);
+    src.start(t, off, dur);
+    track(src);
+  }
+
+  /* 振荡器音：可滑音 / 滤波 */
+  function T(o = {}) {
+    if (!ctx) return;
+    const dur = Math.max(0.02, o.dur || 0.12);
+    const t = ctx.currentTime + (o.delay || 0);
     const osc = ctx.createOscillator();
-    osc.type = type;
-    osc.frequency.setValueAtTime(freq, ctx.currentTime);
-    if (slideTo) osc.frequency.exponentialRampToValueAtTime(slideTo, ctx.currentTime + duration);
-    env(osc, 0.005, duration, peak);
-    osc.start();
-    osc.stop(ctx.currentTime + duration + 0.02);
+    osc.type = o.type || 'sine';
+    osc.frequency.setValueAtTime(Math.max(10, o.freq || 220), t);
+    if (o.freqEnd) {
+      osc.frequency.exponentialRampToValueAtTime(Math.max(8, o.freqEnd), t + Math.max(0.01, o.slide || dur));
+    }
+    if (o.detune) osc.detune.value = o.detune;
+
+    let node = osc;
+    if (o.filter) {
+      const f = ctx.createBiquadFilter();
+      f.type = o.filter;
+      f.frequency.value = o.cutoff || 800;
+      f.Q.value = o.Q || 1;
+      node.connect(f); node = f;
+    }
+    const g = env(t, o.amp === undefined ? 0.3 : o.amp,
+      o.attack === undefined ? 0.003 : o.attack,
+      Math.max(0.01, dur - (o.attack === undefined ? 0.003 : o.attack)));
+    node.connect(g);
+    route(g, o.pan || 0, o.verb || 0);
+    osc.start(t);
+    osc.stop(t + dur + 0.03);
+    track(osc);
+  }
+
+  /* 世界坐标 → 声道/距离衰减 */
+  function spatial(pos) {
+    if (!pos) return { gain: 1, pan: 0, dist: 0 };
+    const dx = pos.x - camera.position.x;
+    const dy = pos.y - camera.position.y;
+    const dz = pos.z - camera.position.z;
+    const d = Math.sqrt(dx * dx + dy * dy + dz * dz);
+    const gain = Math.pow(Math.max(0, Math.min(1, 1 - d / 62)), 1.4) * 0.9 + 0.1;
+    const yaw = player.yaw;
+    const rx = Math.cos(yaw), rz = -Math.sin(yaw);
+    const flat = Math.sqrt(dx * dx + dz * dz) || 1;
+    const pan = Math.max(-0.8, Math.min(0.8, ((dx * rx + dz * rz) / flat) * 0.8));
+    return { gain, pan, dist: d };
+  }
+
+  function mechTick(delay, amp, freq) {
+    freq = freq || 3600;
+    // 机械咔哒整体抬一档：带通/高通会吃掉大量能量，不抬几乎听不见
+    const a = (amp === undefined ? 0.1 : amp) * 1.9;
+    N({ dur: 0.016, type: 'bandpass', freq, Q: 2.6, amp: a, attack: 0.0008, delay: delay || 0 });
+    N({ dur: 0.034, type: 'highpass', freq: freq * 0.5, amp: a * 0.55, attack: 0.001, delay: (delay || 0) + 0.003 });
+  }
+
+  function magOut(delay) {
+    T({ freq: 250, freqEnd: 140, dur: 0.05, type: 'triangle', amp: 0.09, delay });
+    N({ dur: 0.11, type: 'bandpass', freq: 1500, freqEnd: 2700, Q: 3, amp: 0.09, attack: 0.006, delay: delay + 0.008 });
+    mechTick(delay + 0.03, 0.05, 3000);
+  }
+  function magIn(delay) {
+    T({ freq: 150, freqEnd: 88, dur: 0.09, type: 'sine', amp: 0.15, delay });
+    N({ dur: 0.055, type: 'bandpass', freq: 2200, Q: 1.6, amp: 0.13, attack: 0.001, delay });
+    mechTick(delay + 0.045, 0.07, 2600);
+  }
+  function boltAction(delay) {
+    N({ dur: 0.13, type: 'bandpass', freq: 2400, freqEnd: 3700, Q: 4, amp: 0.08, attack: 0.012, delay });
+    mechTick(delay + 0.10, 0.07, 3200);
+    N({ dur: 0.06, type: 'bandpass', freq: 1700, Q: 2.0, amp: 0.06, delay: delay + 0.15 });
+    mechTick(delay + 0.18, 0.09, 2400);
+  }
+  function pump(delay) {
+    N({ dur: 0.16, type: 'bandpass', freq: 1200, freqEnd: 2100, Q: 2.2, amp: 0.11, attack: 0.008, delay });
+    mechTick(delay + 0.12, 0.09, 2200);
+    T({ freq: 180, freqEnd: 108, dur: 0.05, type: 'triangle', amp: 0.08, delay: delay + 0.12 });
+    N({ dur: 0.10, type: 'bandpass', freq: 1500, freqEnd: 880, Q: 2.6, amp: 0.08, delay: delay + 0.22 });
+    mechTick(delay + 0.30, 0.07, 2800);
+  }
+
+  function duck(amount, secs) {
+    if (!amb) return;
+    const t = ctx.currentTime;
+    amb.gain.cancelScheduledValues(t);
+    amb.gain.setTargetAtTime(AMB_BASE * (1 - Math.min(0.85, amount)), t, 0.03);
+    // 用绝对时间而不是累计 dt：低帧率下也不会一直压着环境声
+    duckUntil = Math.max(duckUntil, ctx.currentTime + (secs || 0));
+  }
+
+  /* ---------------- 脚步 ---------------- */
+  function step(o = {}) {
+    if (!ctx) return;
+    const sprint = o.sprint ? 1 : 0;
+    const crouch = o.crouch ? 1 : 0;
+    const amp = (o.amp === undefined ? 1 : o.amp) * (crouch ? 0.42 : 1) * (sprint ? 1.3 : 1);
+    const pan = o.pan === undefined ? (Math.random() * 0.5 - 0.25) : o.pan;
+    const wet = o.wet === undefined ? wetnessAt(player.pos.x, player.pos.z) : o.wet;
+    const base = (76 - wet * 8) + Math.random() * 30;
+
+    // 鞋跟落地的低频：湿地面更闷
+    T({ freq: base, freqEnd: base * 0.55, dur: 0.085 + wet * 0.02, type: 'sine', amp: 0.10 * amp, attack: 0.002, pan });
+    // 可听的中低频“咚”（笔记本小喇叭也能读到的脚步重量）
+    T({ freq: 190 + Math.random() * 40, freqEnd: 120, dur: 0.055, type: 'triangle', amp: 0.045 * amp, attack: 0.002, pan });
+    // 沥青/混凝土的硬质接触
+    N({ dur: 0.065, type: 'bandpass', freq: 1400 - wet * 480, freqEnd: 1000 - wet * 380, Q: 0.9, amp: 0.095 * amp, attack: 0.002, pan });
+    // 碎石粒
+    N({ dur: 0.09, type: 'bandpass', freq: 3100 + Math.random() * 900, Q: 0.7, amp: (0.068 - wet * 0.022) * amp, attack: 0.002, delay: 0.005, pan, freqEnd: 1900 });
+    // 干混凝土的清脆鞋底叩击
+    N({ dur: 0.022, type: 'highpass', freq: 5200, amp: (0.045 - wet * 0.034) * amp, attack: 0.0008, pan });
+    if (wet > 0.15) {
+      // 湿沥青：水膜被踩开的短促“啪”
+      T({ freq: 150, freqEnd: 72, dur: 0.09, type: 'sine', amp: 0.11 * wet * amp, attack: 0.003, delay: 0.01, pan });
+      N({ dur: 0.14 + wet * 0.08, type: 'bandpass', freq: 1500, freqEnd: 560, Q: 0.6, amp: 0.145 * wet * amp, attack: 0.005, delay: 0.012, pan, verb: 0.16 });
+      if (Math.random() < 0.25 + wet * 0.4) {
+        N({ dur: 0.11, type: 'bandpass', freq: 1300, freqEnd: 580, Q: 7, amp: 0.060 * wet * amp, attack: 0.008, delay: 0.03, pan });
+      }
+    }
+    stats.steps++;
+  }
+
+  function land(k) {
+    if (!ctx) return;
+    const amp = 0.55 + 0.55 * Math.min(1, k || 0.5);
+    T({ freq: 70, freqEnd: 40, dur: 0.2, type: 'sine', amp: 0.18 * amp, attack: 0.003 });
+    N({ dur: 0.16, type: 'lowpass', freq: 520, freqEnd: 180, amp: 0.12 * amp, attack: 0.002 });
+    N({ dur: 0.10, type: 'bandpass', freq: 2600, Q: 0.7, amp: 0.07 * amp, attack: 0.001, delay: 0.01 });
+    N({ dur: 0.09, type: 'bandpass', freq: 1900, Q: 0.8, amp: 0.10 * amp, delay: 0.07 });
+    stats.steps++;
+  }
+
+  /* ---------------- 枪械 ---------------- */
+  function shoot(idx) {
+    if (!ctx) return;
+    const w = WEAPONS[idx] || WEAPONS[0];
+    duck(w.id === 'shotgun' ? 0.62 : 0.45, w.id === 'shotgun' ? 0.55 : 0.35);
+    stats.shots++;
+
+    // 扳机/击锤机械声（短促、靠前）
+    mechTick(0, 0.09, 4200);
+    T({ freq: 170, freqEnd: 132, dur: 0.028, type: 'square', amp: 0.06, attack: 0.001 });
+
+    if (w.id === 'shotgun') {
+      T({ freq: 108, freqEnd: 34, dur: 0.34, type: 'sine', amp: 0.80, attack: 0.003, verb: 0.18 });
+      N({ dur: 0.30, type: 'lowpass', freq: 1700, freqEnd: 240, amp: 0.50, attack: 0.002, verb: 0.45 });
+      N({ dur: 0.075, type: 'highpass', freq: 3100, amp: 0.26, attack: 0.001 });
+      N({ dur: 0.45, type: 'lowpass', freq: 420, amp: 0.16, delay: 0.012, verb: 0.5 });
+    } else if (w.id === 'rifle') {
+      T({ freq: 185, freqEnd: 50, dur: 0.13, type: 'sine', amp: 0.62, attack: 0.002, verb: 0.12 });
+      N({ dur: 0.085, type: 'bandpass', freq: 2700, freqEnd: 900, Q: 0.8, amp: 0.40, attack: 0.001, verb: 0.30 });
+      N({ dur: 0.045, type: 'highpass', freq: 5200, amp: 0.20, attack: 0.001 });
+      N({ dur: 0.24, type: 'lowpass', freq: 850, freqEnd: 260, amp: 0.17, delay: 0.02, verb: 0.5 });
+    } else {
+      T({ freq: 205, freqEnd: 58, dur: 0.12, type: 'sine', amp: 0.64, attack: 0.002, verb: 0.12 });
+      N({ dur: 0.08, type: 'bandpass', freq: 2400, freqEnd: 980, Q: 0.9, amp: 0.38, attack: 0.001, verb: 0.28 });
+      N({ dur: 0.04, type: 'highpass', freq: 4800, amp: 0.16, attack: 0.001 });
+      N({ dur: 0.20, type: 'lowpass', freq: 700, freqEnd: 240, amp: 0.12, delay: 0.02, verb: 0.45 });
+    }
+    // 港区远处的回声拍打
+    N({ dur: 0.42, type: 'lowpass', freq: 520, amp: 0.09, delay: 0.17, verb: 0.55 });
+  }
+
+  function reload(idx) {
+    if (!ctx) return;
+    const w = WEAPONS[idx] || WEAPONS[0];
+    if (w.id === 'shotgun') {
+      // 逐发塞弹
+      [0.22, 0.40, 0.57].forEach((d, i) => {
+        // 铜壳塞进弹仓：管状弹仓的金属摩擦 + 顶到位的轻响
+        N({ dur: 0.075, type: 'bandpass', freq: 1900 + i * 120, Q: 1.4, amp: 0.19, attack: 0.001, delay: d });
+        N({ dur: 0.030, type: 'highpass', freq: 4200, amp: 0.09, attack: 0.0008, delay: d + 0.02 });
+        mechTick(d + 0.045, 0.09, 2500);
+        T({ freq: 130, freqEnd: 92, dur: 0.06, type: 'sine', amp: 0.14, delay: d });
+      });
+      pump(1.15);
+    } else if (w.id === 'rifle') {
+      magOut(0.20);
+      magIn(0.70);
+      boltAction(1.08);
+    } else {
+      magOut(0.10);
+      magIn(0.38);
+      boltAction(0.56);
+    }
+  }
+
+  function empty() {
+    if (!ctx) return;
+    mechTick(0, 0.13, 3000);
+    T({ freq: 135, freqEnd: 110, dur: 0.04, type: 'square', amp: 0.10 });
+  }
+
+  function click() {
+    if (!ctx) return;
+    N({ dur: 0.07, type: 'lowpass', freq: 900, amp: 0.10, attack: 0.004 });
+    mechTick(0.015, 0.07, 2300);
+  }
+
+  /* ---------------- 命中 ---------------- */
+  function impactMetal(pos) {
+    if (!ctx) return;
+    const s = spatial(pos);
+    const base = 1450 + Math.random() * 600;
+    T({ freq: base, dur: 0.20, type: 'sine', amp: 0.135 * s.gain, pan: s.pan, verb: 0.35 });
+    T({ freq: base * 1.63, dur: 0.14, type: 'sine', amp: 0.080 * s.gain, pan: s.pan, verb: 0.30 });
+    T({ freq: base * 2.41, dur: 0.10, type: 'sine', amp: 0.055 * s.gain, pan: s.pan, verb: 0.22 });
+    N({ dur: 0.05, type: 'bandpass', freq: 2800, Q: 1.2, amp: 0.24 * s.gain, attack: 0.001, pan: s.pan, verb: 0.28 });
+    T({ freq: 140, freqEnd: 78, dur: 0.08, type: 'sine', amp: 0.13 * s.gain, pan: s.pan });
+    stats.impacts++;
+  }
+
+  function impactGround(pos) {
+    if (!ctx) return;
+    const s = spatial(pos);
+    const wet = pos ? wetnessAt(pos.x, pos.z) : 0;
+    N({ dur: 0.08, type: 'lowpass', freq: 430, freqEnd: 190, amp: 0.38 * s.gain, attack: 0.002, pan: s.pan });
+    N({ dur: 0.055, type: 'bandpass', freq: 2400, Q: 0.7, amp: 0.19 * s.gain, attack: 0.001, delay: 0.004, pan: s.pan });
+    N({ dur: 0.05, type: 'highpass', freq: 4200, amp: 0.10 * s.gain, attack: 0.001, delay: 0.012, pan: s.pan });
+    if (wet > 0.3) {
+      // 打在积水里：溅水
+      N({ dur: 0.09 + wet * 0.07, type: 'bandpass', freq: 2200, freqEnd: 760, Q: 0.7, amp: 0.20 * wet * s.gain, attack: 0.003, delay: 0.004, pan: s.pan, verb: 0.15 });
+    }
+    stats.impacts++;
+  }
+
+  function hit(kind, pos) {
+    if (!ctx) return;
+    if (kind === 'metal') { impactMetal(pos); return; }
+    const s = spatial(pos);
+    T({ freq: 150, freqEnd: 66, dur: 0.10, type: 'sine', amp: 0.15 * s.gain, pan: s.pan });
+    N({ dur: 0.07, type: 'lowpass', freq: 520, freqEnd: 220, Q: 2, amp: 0.13 * s.gain, attack: 0.002, pan: s.pan });
+    N({ dur: 0.03, type: 'bandpass', freq: 1700, Q: 0.9, amp: 0.055 * s.gain, attack: 0.001, delay: 0.008, pan: s.pan });
+  }
+
+  function kill(pos) {
+    if (!ctx) return;
+    const s = spatial(pos);
+    // 确认音：两段上行
+    T({ freq: 880, dur: 0.10, type: 'triangle', amp: 0.11 * Math.max(0.5, s.gain), delay: 0.03, verb: 0.3, pan: s.pan * 0.5 });
+    T({ freq: 1320, dur: 0.18, type: 'triangle', amp: 0.075 * Math.max(0.5, s.gain), delay: 0.11, verb: 0.4, pan: s.pan * 0.5 });
+    // 身体倒地
+    T({ freq: 95, freqEnd: 52, dur: 0.18, type: 'sine', amp: 0.15 * s.gain, delay: 0.05, pan: s.pan });
+    N({ dur: 0.16, type: 'lowpass', freq: 360, freqEnd: 160, amp: 0.10 * s.gain, delay: 0.06, pan: s.pan });
+  }
+
+  function hurt() {
+    if (!ctx) return;
+    duck(0.3, 0.4);
+    T({ freq: 92, freqEnd: 46, dur: 0.30, type: 'sine', amp: 0.48, attack: 0.004 });
+    N({ dur: 0.16, type: 'lowpass', freq: 320, freqEnd: 140, amp: 0.30, attack: 0.003 });
+    T({ freq: 1650, dur: 0.45, type: 'sine', amp: 0.035, delay: 0.02, verb: 0.2 });
+  }
+
+  function enemyShoot(pos) {
+    if (!ctx) return;
+    const s = spatial(pos);
+    T({ freq: 720, freqEnd: 250, dur: 0.16, type: 'sawtooth', amp: 0.13 * s.gain, filter: 'lowpass', cutoff: 2100, pan: s.pan, verb: 0.2 });
+    N({ dur: 0.09, type: 'bandpass', freq: 1500, Q: 1.2, amp: 0.09 * s.gain, attack: 0.002, pan: s.pan });
+  }
+
+  function waveCue() {
+    if (!ctx) return;
+    [440, 554, 660].forEach((f, i) => {
+      T({ freq: f, dur: 0.20, type: 'triangle', amp: 0.14, delay: i * 0.09, verb: 0.45 });
+    });
+  }
+
+  function gameOverCue() {
+    if (!ctx) return;
+    [330, 262, 196].forEach((f, i) => {
+      T({ freq: f, dur: 0.34, type: 'sawtooth', amp: 0.16, delay: i * 0.16, filter: 'lowpass', cutoff: 1200, verb: 0.35 });
+    });
+    N({ dur: 0.9, type: 'lowpass', freq: 300, amp: 0.10, attack: 0.05 });
+  }
+
+  /* ---------------- 环境声 ---------------- */
+  function startAmbience() {
+    if (ambNodes || !ctx) return;
+    const t = ctx.currentTime;
+    const list = [];
+    amb.gain.cancelScheduledValues(t);
+    amb.gain.setValueAtTime(0.0001, t);
+    amb.gain.exponentialRampToValueAtTime(AMB_BASE, t + 3.0);
+
+    // 港口低频嗡鸣（变压器/远岸机械）
+    const humG = ctx.createGain(); humG.gain.value = 0.040;
+    const humLP = ctx.createBiquadFilter(); humLP.type = 'lowpass'; humLP.frequency.value = 260; humLP.Q.value = 0.7;
+    humLP.connect(humG); humG.connect(amb);
+    [[55, 0.5], [110.3, 0.16], [82.4, 0.12]].forEach(([f, a]) => {
+      const o = ctx.createOscillator(); o.type = 'sine'; o.frequency.value = f;
+      const g = ctx.createGain(); g.gain.value = a;
+      o.connect(g); g.connect(humLP); o.start(t); list.push(o);
+    });
+    const humLFO = ctx.createOscillator(); humLFO.frequency.value = 0.06;
+    const humDepth = ctx.createGain(); humDepth.gain.value = 0.012;
+    humLFO.connect(humDepth); humDepth.connect(humG.gain); humLFO.start(t); list.push(humLFO);
+
+    // 变压器嗡声
+    const buzz = ctx.createOscillator(); buzz.type = 'sawtooth'; buzz.frequency.value = 120;
+    const buzzF = ctx.createBiquadFilter(); buzzF.type = 'lowpass'; buzzF.frequency.value = 420;
+    const buzzG = ctx.createGain(); buzzG.gain.value = 0.006;
+    buzz.connect(buzzF); buzzF.connect(buzzG); buzzG.connect(amb); buzz.start(t); list.push(buzz);
+
+    // 海港风声：棕噪声 + 缓慢移动的带通
+    const wind = ctx.createBufferSource(); wind.buffer = brownBuf; wind.loop = true;
+    const windF = ctx.createBiquadFilter(); windF.type = 'bandpass'; windF.frequency.value = 420; windF.Q.value = 0.55;
+    const windG = ctx.createGain(); windG.gain.value = 0.115;
+    wind.connect(windF); windF.connect(windG); windG.connect(amb);
+    const windLFO = ctx.createOscillator(); windLFO.frequency.value = 0.07;
+    const windLFOG = ctx.createGain(); windLFOG.gain.value = 0.038;
+    windLFO.connect(windLFOG); windLFOG.connect(windG.gain);
+    const windLFO2 = ctx.createOscillator(); windLFO2.frequency.value = 0.043;
+    const windLFO2G = ctx.createGain(); windLFO2G.gain.value = 150;
+    windLFO2.connect(windLFO2G); windLFO2G.connect(windF.frequency);
+    wind.start(t); windLFO.start(t); windLFO2.start(t); list.push(wind, windLFO, windLFO2);
+
+    // 码头远处的低频浪涌
+    const swell = ctx.createBufferSource(); swell.buffer = brownBuf; swell.loop = true; swell.playbackRate.value = 0.6;
+    const swellF = ctx.createBiquadFilter(); swellF.type = 'lowpass'; swellF.frequency.value = 130;
+    const swellG = ctx.createGain(); swellG.gain.value = 0.13;
+    const swellLFO = ctx.createOscillator(); swellLFO.frequency.value = 0.05;
+    const swellLFOG = ctx.createGain(); swellLFOG.gain.value = 0.045;
+    swell.connect(swellF); swellF.connect(swellG); swellG.connect(amb);
+    swellLFO.connect(swellLFOG); swellLFOG.connect(swellG.gain);
+    swell.start(t); swellLFO.start(t); list.push(swell, swellLFO);
+
+    ambNodes = list;
+  }
+
+  function gull() {
+    const pan = Math.random() * 1.4 - 0.7;
+    const n = 2 + Math.floor(Math.random() * 3);
+    for (let i = 0; i < n; i++) {
+      const d = i * (0.14 + Math.random() * 0.08);
+      const f = 1080 + Math.random() * 380;
+      T({ freq: f, freqEnd: f * 0.62, dur: 0.13, type: 'sawtooth', amp: 0.035, filter: 'bandpass', cutoff: f * 1.1, Q: 3, delay: d, pan, verb: 0.35 });
+      T({ freq: f * 1.02, freqEnd: f * 0.66, dur: 0.12, type: 'sawtooth', amp: 0.022, filter: 'bandpass', cutoff: f * 1.2, Q: 2.5, delay: d + 0.01, pan, verb: 0.3 });
+    }
+    stats.ambEvents++;
+  }
+
+  function clang() {
+    const pan = Math.random() * 1.6 - 0.8;
+    const base = 220 + Math.random() * 260;
+    const parts = [1, 1.73, 2.31, 3.14];
+    parts.forEach((m, i) => {
+      T({ freq: base * m, dur: 1.4 / (i + 1), type: 'sine', amp: 0.030 / (1 + i * 0.35), delay: i * 0.004, pan, verb: 0.55 });
+    });
+    N({ dur: 0.05, type: 'bandpass', freq: 1600, Q: 1.4, amp: 0.05, attack: 0.001, pan });
+    stats.ambEvents++;
+  }
+
+  function crane() {
+    const pan = Math.random() * 1.4 - 0.7;
+    T({ freq: 62, freqEnd: 44, dur: 1.2, type: 'sawtooth', amp: 0.045, filter: 'lowpass', cutoff: 170, attack: 0.25, pan, verb: 0.4 });
+    N({ dur: 1.1, type: 'bandpass', freq: 320, freqEnd: 240, Q: 2, amp: 0.045, attack: 0.2, pan, verb: 0.45 });
+    N({ dur: 0.10, type: 'bandpass', freq: 900, freqEnd: 600, Q: 5, amp: 0.03, attack: 0.02, delay: 0.5, pan });
+    stats.ambEvents++;
+  }
+
+  function ambEvent() {
+    if (!ctx) return;
+    const r = Math.random();
+    if (r < 0.42) gull();
+    else if (r < 0.74) clang();
+    else crane();
+  }
+
+  function update(dt) {
+    if (!ctx) return;
+    stats.ctxState = ctx.state;
+    if (duckUntil > 0) {
+      if (ctx.currentTime >= duckUntil) {
+        duckUntil = 0;
+        if (amb) amb.gain.setTargetAtTime(AMB_BASE, ctx.currentTime, 0.35);
+      }
+    }
+    if (ambNodes) {
+      // 用音频时钟而不是帧累计 dt：掉帧时远处的吊机/海鸥不会被饿死
+      if (!ambNext) ambNext = ctx.currentTime + 4 + Math.random() * 5;
+      if (ctx.currentTime >= ambNext) {
+        ambEvent();
+        ambNext = ctx.currentTime + 9 + Math.random() * 15;
+      }
+    }
+    if (muted && sfx) sfx.gain.value = 0;
   }
 
   return {
-    init,
-    shoot(idx) {
-      if (!ctx) return;
-      if (idx === 1) { tone(220, 0.08, 'square', 0.35, 90); noise(0.07, 1800, 0.35); }
-      else { tone(320, 0.1, 'square', 0.4, 110); noise(0.08, 2200, 0.4); }
+    init, update, step, land, shoot, reload, empty, click,
+    impactMetal, impactGround, hit, kill, hurt, enemyShoot, duck,
+    wave: waveCue, gameOver: gameOverCue,
+    ambEvent,
+    samplePeak,
+    recordStart: () => {
+      if (!masterOut || !window.MediaRecorder) return false;
+      try {
+        recChunks = [];
+        mediaDest = ctx.createMediaStreamDestination();
+        masterOut.connect(mediaDest);
+        recorder = new MediaRecorder(mediaDest.stream, { mimeType: 'audio/webm' });
+        recorder.ondataavailable = (e) => { if (e.data && e.data.size) recChunks.push(e.data); };
+        recorder.start();
+        return true;
+      } catch (e) { fail('recordStart', e); return false; }
     },
-    hit() { if (!ctx) return; tone(1180, 0.09, 'sine', 0.35, 1720); },
-    kill() { if (!ctx) return; tone(520, 0.12, 'triangle', 0.25, 260); },
-    reload() { if (!ctx) return; tone(180, 0.05, 'square', 0.18); setTimeout(() => tone(240, 0.06, 'square', 0.2), 110); },
-    empty() { if (!ctx) return; tone(120, 0.05, 'square', 0.15); },
-    click() { if (!ctx) return; tone(900, 0.03, 'sine', 0.12); },
-    hurt() { if (!ctx) return; tone(90, 0.22, 'sine', 0.5, 55); noise(0.12, 300, 0.3); },
-    enemyShoot() { if (!ctx) return; tone(640, 0.12, 'sawtooth', 0.12, 240); },
-    wave() { if (!ctx) return; [440, 554, 660].forEach((f, i) => setTimeout(() => tone(f, 0.18, 'triangle', 0.2), i * 90)); },
-    gameOver() { if (!ctx) return; [330, 262, 196].forEach((f, i) => setTimeout(() => tone(f, 0.32, 'sawtooth', 0.22), i * 160)); },
+    recordStop: () => new Promise((resolve) => {
+      if (!recorder) { resolve(''); return; }
+      const r = recorder;
+      recorder = null;
+      r.onstop = () => {
+        try {
+          if (mediaDest && masterOut) { try { masterOut.disconnect(mediaDest); } catch (e) {} }
+          mediaDest = null;
+          const blob = new Blob(recChunks, { type: 'audio/webm' });
+          const fr = new FileReader();
+          fr.onload = () => resolve(String(fr.result || ''));
+          fr.readAsDataURL(blob);
+        } catch (e) { fail('recordStop', e); resolve(''); }
+      };
+      try { r.stop(); } catch (e) { fail('recordStop', e); resolve(''); }
+    }),
+    testPulse: (amp = 0.8, freq = 440, dur = 0.15) => {
+      T({ freq, dur, type: 'sine', amp, attack: 0.004 });
+      return true;
+    },
+    testDirect: (amp = 0.8, freq = 440, dur = 0.2) => {
+      if (!ctx) return false;
+      const t = ctx.currentTime;
+      const o = ctx.createOscillator();
+      o.frequency.value = freq;
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.exponentialRampToValueAtTime(amp, t + 0.004);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      o.connect(g);
+      g.connect(ctx.destination);
+      o.start(t);
+      o.stop(t + dur + 0.02);
+      return true;
+    },
+    stats: () => ({
+      ok: stats.ok, ctxState: ctx ? ctx.state : 'none',
+      sampleRate: stats.sampleRate, voices: stats.voices,
+      shots: stats.shots, steps: stats.steps, impacts: stats.impacts,
+      ambEvents: stats.ambEvents,
+      rms: +stats.rms.toFixed(4), peak: +stats.peak.toFixed(3),
+      peakHold: +stats.peakHold.toFixed(3),
+      ambGain: amb ? +amb.gain.value.toFixed(3) : 0,
+      wetSample: !!wetSample,
+      errors: stats.errors.slice(),
+    }),
+    resetPeak: () => { stats.peakHold = 0; },
+    setMuted: (m) => { muted = !!m; if (sfx) sfx.gain.value = muted ? 0 : 1.15; },
+    debug: () => ({
+      ctx: !!ctx, ambNodes: ambNodes ? ambNodes.length : 0,
+      noise: noiseBuf ? noiseBuf.duration : 0, verb: verb && verb.buffer ? verb.buffer.duration : 0,
+      sfxPeak: (() => {
+        if (!sfxProbe) return 0;
+        sfxProbe.getFloatTimeDomainData(sfxProbeBuf);
+        let pk = 0;
+        for (let i = 0; i < sfxProbeBuf.length; i++) { const a = Math.abs(sfxProbeBuf[i]); if (a > pk) pk = a; }
+        return +pk.toFixed(3);
+      })(),
+    }),
+    wetness: (x, z) => +wetnessAt(x, z).toFixed(3),
   };
 })();
 
@@ -3608,7 +4744,17 @@ $('resumeBtn').addEventListener('click', () => resumeGame());
 $('restartBtn').addEventListener('click', () => restartGame());
 $('restartBtnPause').addEventListener('click', () => restartGame());
 
+function syncOrientation() {
+  if (!MOBILE) return;
+  const portrait = window.innerHeight > window.innerWidth * 1.02;
+  document.body.classList.toggle('portrait', portrait);
+  if (portrait && state === 'playing') pauseGame();
+}
+syncOrientation();
+window.addEventListener('orientationchange', () => setTimeout(syncOrientation, 150));
+
 canvas.addEventListener('click', () => {
+  if (MOBILE) return;
   if (state === 'playing' && document.pointerLockElement !== canvas) {
     requestLock();
   }
@@ -3618,9 +4764,10 @@ window.addEventListener('resize', () => {
   camera.aspect = window.innerWidth / window.innerHeight;
   camera.updateProjectionMatrix();
   renderer.setSize(window.innerWidth, window.innerHeight);
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.75));
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, PERF.dprCap));
   composer.setSize(window.innerWidth, window.innerHeight);
   bloom.resolution.set(window.innerWidth, window.innerHeight);
+  syncOrientation();
 });
 
 /* =========================================================
@@ -3630,6 +4777,7 @@ const air = createAtmosphere({
   THREE, scene, camera, renderer,
   sunDir: sun.position.clone().normalize(),
   flare: flareU,
+  dustCount: PERF.dust,
 });
 {
   // 只把大块遮挡物交给眩光遮挡检测，避免每帧遍历所有小零件
@@ -3656,10 +4804,18 @@ const dist = createDistance({
 
 const clock = new THREE.Clock();
 let debugCam = false;
+let fpsSmooth = 60;
+let lastFrameMs = performance.now();
 
 function animate() {
   requestAnimationFrame(animate);
   const dt = Math.min(clock.getDelta(), 0.05);
+  const nowMs = performance.now();
+  const rawDt = (nowMs - lastFrameMs) / 1000;
+  lastFrameMs = nowMs;
+  if (rawDt > 0.0005 && rawDt < 1) {
+    fpsSmooth += (1 / rawDt - fpsSmooth) * 0.06;
+  }
 
   if (state === 'playing') {
     updatePlayer(dt);
@@ -3669,6 +4825,8 @@ function animate() {
     updateOrbs(dt);
     updateHUD();
   }
+
+  audio.update(dt);
 
   // 效果池更新（暂停也继续淡出）
   for (const t of tracers) {
@@ -3761,6 +4919,10 @@ function animate() {
   window.__frameInfo = {
     calls: renderer.info.render.calls,
     tris: renderer.info.render.triangles,
+    fps: +fpsSmooth.toFixed(1),
+    dpr: +renderer.getPixelRatio().toFixed(2),
+    mobile: MOBILE,
+    perf: PERF_INFO,
   };
 }
 animate();
@@ -3776,6 +4938,7 @@ window.__game = {
   state: () => state,
   stats: () => ({
     state, wave, score, hp: player.hp, ammo,
+    reloading,
     weapon: WEAPONS[currentWeapon].id,
     mag: WEAPONS[currentWeapon].mag,
     enemies: enemies.filter(e => e.alive).length,
@@ -3789,7 +4952,20 @@ window.__game = {
     damageTaken: combatStats.damageTaken,
     pendingSpawns, intermission,
     pos: player.pos.toArray().map(n => +n.toFixed(2)),
+    yaw: +player.yaw.toFixed(3),
+    pitch: +player.pitch.toFixed(3),
+    ads,
+    mobile: MOBILE,
+    aimAssist: { enabled: AIM_ASSIST.enabled, maxAngleDeg: AIM_ASSIST.maxAngleDeg, strength: AIM_ASSIST.strength },
+    touch: { active: touchMove.active, mx: +touchMove.mx.toFixed(2), my: +touchMove.my.toFixed(2), mag: +touchMove.mag.toFixed(2) },
   }),
+  aimAssist: (enableOrStrength, strength) => {
+    if (typeof enableOrStrength === 'boolean') AIM_ASSIST.enabled = enableOrStrength;
+    if (typeof enableOrStrength === 'number') AIM_ASSIST.strength = Math.max(0, Math.min(1, enableOrStrength));
+    if (typeof strength === 'number') AIM_ASSIST.strength = Math.max(0, Math.min(1, strength));
+    return { ...AIM_ASSIST };
+  },
+  touch: () => ({ ...touchMove, stick: stickTouchId !== null, look: lookTouchId !== null }),
   enemies: () => enemies.filter(e => e.alive).map((e, i) => ({
     i, type: e.type, hp: e.hp, maxHp: e.maxHp, pos: e.mesh.position.toArray().map(n => +n.toFixed(2)),
   })),
@@ -3859,6 +5035,20 @@ window.__game = {
   },
   spawnWaveNow: () => { spawnQueue = buildWaveQueue(wave); pendingSpawns = spawnQueue.length; spawnTimer = 0; },
   spawnType: (type = 'rifle', x = 0, z = -6) => { spawnEnemy(wave, type, x, z); return true; },
+  aimProbe: (angleDeg = 4) => {
+    const e = enemies.find(x => x.alive);
+    if (!e) return null;
+    const ET = ENEMY_TYPES[e.type] || ENEMY_TYPES.rifle;
+    const c = e.mesh.position.clone().add(new THREE.Vector3(0, ET.hitY, 0));
+    const to = c.clone().sub(camera.position).normalize();
+    const a = angleDeg * Math.PI / 180;
+    const base = to.clone().applyAxisAngle(new THREE.Vector3(0, 1, 0), a).normalize();
+    const out = aimAssistDir(base, camera.position);
+    return {
+      before: +(base.angleTo(to) * 180 / Math.PI).toFixed(2),
+      after: +(out.angleTo(to) * 180 / Math.PI).toFixed(2),
+    };
+  },
   setWave: (n = 1) => {
     wave = Math.max(1, Math.floor(n));
     spawnQueue = buildWaveQueue(wave);

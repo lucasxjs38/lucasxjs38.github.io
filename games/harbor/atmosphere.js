@@ -289,7 +289,7 @@ function makeGlowTexture(THREE) {
   return t;
 }
 
-export function createAtmosphere({ THREE, scene, camera, renderer, sunDir, flare }) {
+export function createAtmosphere({ THREE, scene, camera, renderer, sunDir, flare, dustCount = 520 }) {
   const sun = sunDir.clone().normalize();
   const group = new THREE.Group();
   group.name = 'atmosphere';
@@ -433,7 +433,7 @@ export function createAtmosphere({ THREE, scene, camera, renderer, sunDir, flare
   group.add(shafts);
 
   /* ---------------- dust motes (1 draw call) ---------------- */
-  const DUST_COUNT = 520;
+  const DUST_COUNT = dustCount;
   const dustPos = new Float32Array(DUST_COUNT * 3);
   const dustSeed = new Float32Array(DUST_COUNT);
   const R = 26, HY = 15;
