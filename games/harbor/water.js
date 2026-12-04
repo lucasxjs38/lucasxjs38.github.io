@@ -370,8 +370,10 @@ const FRAG = /* glsl */`
     sdir = normalize(vec2(sdir.x, sdir.y * 2.4));
     vec2 pdir = vec2(-sdir.y, sdir.x);
 
-    // rotate per pixel: turns 9 discrete taps into soft grain
-    float ka = (hash12(gl_FragCoord.xy * 0.731) - 0.5) * 1.0;
+    // per-pixel rotate: only a slight jitter now; the mip chain below does
+    // the actual de-patterning (a fixed 9-tap kernel used to leave a
+    // chevron / "watermark" grid on smooth wet areas).
+    float ka = (hash12(gl_FragCoord.xy * 0.731) - 0.5) * 0.44;
     float ca = cos(ka), sa = sin(ka);
     sdir = vec2(sdir.x * ca - sdir.y * sa, sdir.x * sa + sdir.y * ca);
     pdir = vec2(-sdir.y, sdir.x);
@@ -379,15 +381,14 @@ const FRAG = /* glsl */`
     float R = (2.40 + 22.0 * rough * rough) * uTexel.y;
     vec2 base = uv + off;
 
-    vec3 refl = texture2D(tDiffuse, base).rgb * 0.27;
-    refl += (texture2D(tDiffuse, base + sdir * R * 2.6).rgb
-           + texture2D(tDiffuse, base - sdir * R * 2.6).rgb) * 0.11;
-    refl += (texture2D(tDiffuse, base + pdir * R * 0.85).rgb
-           + texture2D(tDiffuse, base - pdir * R * 0.85).rgb) * 0.11;
-    refl += (texture2D(tDiffuse, base + (sdir * 1.3 + pdir * 0.7) * R).rgb
-           + texture2D(tDiffuse, base + (sdir * 1.3 - pdir * 0.7) * R).rgb
-           + texture2D(tDiffuse, base - (sdir * 1.3 + pdir * 0.7) * R).rgb
-           + texture2D(tDiffuse, base - (sdir * 1.3 - pdir * 0.7) * R).rgb) * 0.0725;
+    // Blur by sampling the reflection RT's mip chain: a wide gaussian-ish
+    // footprint per tap, so no discrete ghost offsets / zig-zag edges.
+    float lodBias = clamp(0.85 + rough * 3.70 + camDist * 0.006, 0.0, 4.8);
+    vec3 refl = texture2D(tDiffuse, base, lodBias).rgb * 0.32;
+    refl += texture2D(tDiffuse, base + sdir * R, lodBias).rgb * 0.185;
+    refl += texture2D(tDiffuse, base - sdir * R, lodBias).rgb * 0.185;
+    refl += texture2D(tDiffuse, base + pdir * R * 0.60, lodBias).rgb * 0.155;
+    refl += texture2D(tDiffuse, base - pdir * R * 0.60, lodBias).rgb * 0.155;
 
     /* --- highlight roll-off: sun becomes a streak, not a slab ----- */
     float reflLum = dot(refl, vec3(0.2126, 0.7152, 0.0722));
@@ -604,15 +605,14 @@ const PUDDLE_FRAG = /* glsl */`
     float R = (0.55 + 9.0 * rough * rough) * uTexel.y;
     vec2 base = uv + off;
 
-    vec3 refl = texture2D(tDiffuse, base).rgb * 0.27;
-    refl += (texture2D(tDiffuse, base + sdir * R * 2.6).rgb
-           + texture2D(tDiffuse, base - sdir * R * 2.6).rgb) * 0.11;
-    refl += (texture2D(tDiffuse, base + pdir * R * 0.85).rgb
-           + texture2D(tDiffuse, base - pdir * R * 0.85).rgb) * 0.11;
-    refl += (texture2D(tDiffuse, base + (sdir * 1.3 + pdir * 0.7) * R).rgb
-           + texture2D(tDiffuse, base + (sdir * 1.3 - pdir * 0.7) * R).rgb
-           + texture2D(tDiffuse, base - (sdir * 1.3 + pdir * 0.7) * R).rgb
-           + texture2D(tDiffuse, base - (sdir * 1.3 - pdir * 0.7) * R).rgb) * 0.0725;
+    // puddles are near-mirrors: keep the mip bias tiny and use the same
+    // 5-tap footprint so the shared RT's mip chain smooths hard edges.
+    float lodBias = clamp(0.35 + rough * 2.20 + camDist * 0.003, 0.0, 3.0);
+    vec3 refl = texture2D(tDiffuse, base, lodBias).rgb * 0.32;
+    refl += texture2D(tDiffuse, base + sdir * R, lodBias).rgb * 0.185;
+    refl += texture2D(tDiffuse, base - sdir * R, lodBias).rgb * 0.185;
+    refl += texture2D(tDiffuse, base + pdir * R * 0.60, lodBias).rgb * 0.155;
+    refl += texture2D(tDiffuse, base - pdir * R * 0.60, lodBias).rgb * 0.155;
 
     float reflLum = dot(refl, vec3(0.2126, 0.7152, 0.0722));
     refl *= 1.0 / (1.0 + max(0.0, reflLum - 0.30) * 1.05);
@@ -822,6 +822,18 @@ export function createWetGround({
   reflector.position.y = 0.006; // sit a few mm over the base to avoid z-fighting
   reflector.name = 'WetGroundReflection';
   reflector.renderOrder = 1;
+
+  // The blur kernel samples the reflection RT's mip chain (see FRAG). Enable
+  // mipmaps so each tap covers a wide, smooth footprint instead of a single
+  // texel: this removes the discrete 9-tap zig-zag on smooth wet ground.
+  {
+    const rt = reflector.getRenderTarget();
+    rt.texture.generateMipmaps = true;
+    rt.texture.minFilter = THREE.LinearMipmapLinearFilter;
+    rt.texture.magFilter = THREE.LinearFilter;
+    rt.texture.anisotropy = 4;
+    rt.texture.needsUpdate = true;
+  }
 
   const mat = reflector.material;
   mat.transparent = true;

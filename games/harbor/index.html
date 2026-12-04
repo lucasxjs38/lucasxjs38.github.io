@@ -206,7 +206,7 @@
       <button class="btn" id="startBtn">进入训练场</button>
       <span class="sub">建议全屏 · 键鼠游玩</span>
     </div>
-    <p class="hint">点击后会锁定鼠标指针。按 Esc 可以随时暂停。<br>没有血液、没有尸体，命中只有光和分数。</p>
+    <p class="hint">点击后会锁定鼠标指针。按 Esc 可以随时暂停。<br>没有血液，命中只有光效与分数。</p>
   </div>
 </div>
 
@@ -264,6 +264,7 @@ import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { createWetGround } from './water.js';
 import { createHarborProps } from './structures.js';
 import { createYardProps } from './props.js';
@@ -277,9 +278,8 @@ const CFG = {
   arena: 22,              // 半边长（米）
   wallH: 4,
   player: { hp: 100, speed: 7.2, sprint: 11.5, accel: 55, jump: 7.4, eye: 1.7, radius: 0.45 },
-  regen: { delay: 5, rate: 9 },
-  wave: { base: 2, step: 2, maxAlive: 9, spawnGap: 0.9, intermission: 3 },
-  enemy: { hp: 40, speed: 3.2, keep: 9, fireGap: 1.6, projSpeed: 14, dmg: 9 },
+  regen: { delay: 5.5, rate: 8 },
+  wave: { base: 2, step: 2, maxAlive: 10, spawnGap: 0.8, intermission: 3 },
 };
 
 const WEAPONS = [
@@ -289,6 +289,8 @@ const WEAPONS = [
 ];
 
 const $ = (id) => document.getElementById(id);
+/* 统一时间源：平衡模拟时可用 __simClock 快进 */
+const gameNow = () => (typeof window.__simClock === 'number' ? window.__simClock : performance.now() / 1000);
 
 /* =========================================================
    2. 场景 / 相机 / 渲染器
@@ -972,6 +974,51 @@ function addBox(w, h, d, x, y, z, mat, collide = true, rotY = 0) {
   return mesh;
 }
 
+
+/* ---------------------------------------------------------------
+   Static batching: bake a list of meshes into one merged geometry
+   per material. These props never move, so we lose nothing except
+   per-object frustum culling — and save one draw call each, in the
+   main pass, the shadow pass and the reflection pass.
+   --------------------------------------------------------------- */
+function mergeStaticMeshes(list, name = 'merged-static') {
+  const buckets = new Map();
+  const keep = [];
+  const victims = [];
+  for (const m of list) {
+    if (!m || !m.isMesh || m.isInstancedMesh || !m.material) continue;
+    if (Array.isArray(m.material)) { keep.push(m); continue; }
+    const g = m.geometry;
+    if (!g || !g.attributes.position || g.isInstancedBufferGeometry) { keep.push(m); continue; }
+    m.updateWorldMatrix(true, false);
+    const sig = Object.keys(g.attributes).sort().join(',');
+    const key = [m.material.uuid, sig, g.index ? 'i' : 'n'].join('|');
+    if (!buckets.has(key)) buckets.set(key, { mat: m.material, cast: false, receive: false, geos: [], meshes: [] });
+    const b = buckets.get(key);
+    const clone = g.clone();
+    clone.applyMatrix4(m.matrixWorld);
+    b.geos.push(clone);
+    b.meshes.push(m);
+    b.cast = b.cast || m.castShadow;
+    b.receive = b.receive || m.receiveShadow;
+  }
+  for (const [key, b] of buckets) {
+    if (b.geos.length < 2) { b.geos.forEach((g) => g.dispose()); continue; }
+    const merged = mergeGeometries(b.geos, false);
+    b.geos.forEach((g) => g.dispose());
+    if (!merged) continue;
+    merged.computeBoundingSphere();
+    const mesh = new THREE.Mesh(merged, b.mat);
+    mesh.name = name + '-' + b.meshes.length;
+    mesh.castShadow = b.cast;
+    mesh.receiveShadow = b.receive;
+    mesh.matrixAutoUpdate = false;
+    scene.add(mesh);
+    victims.push(...b.meshes);
+  }
+  for (const m of victims) if (m && m.parent) m.parent.remove(m);
+}
+
 /* 四周围墙：集装箱堆场 */
 const A = CFG.arena;
 const containerMats = [
@@ -1015,8 +1062,10 @@ function addDetail(key, geo, mat, cx, cy, cz, rotY, lx, ly, lz, sx, sy, sz, rx =
   b.mats.push(_dDummy.matrix.clone());
 }
 
+const containerWallMeshes = [];
 function container(x, y, z, w, h, d, matIdx, rotY = 0) {
   const m = new THREE.Mesh(boxGeo, containerMats[((matIdx % containerMats.length) + containerMats.length) % containerMats.length]);
+  containerWallMeshes.push(m);
   m.scale.set(w, h, d);
   m.position.set(x, y + h / 2, z);
   m.rotation.y = rotY;
@@ -1089,6 +1138,8 @@ for (let i = -3; i <= 3; i++) {
   container(side, 2.6, off + 1.2, 2.5, 2.6, 6, i + 2, Math.PI / 2);
 }
 flushContainerDetails();
+// 集装箱外壳都是静态墙体：按材质合并（49 个 mesh -> 6 个）
+mergeStaticMeshes(containerWallMeshes, 'container-wall');
 // 围挡碰撞（看不见的墙）
 colliders.push(
   { minX: -A - 5, maxX: A + 5, minY: 0, maxY: 8, minZ: -A - 4.5, maxZ: -A - 1.5 },
@@ -1164,6 +1215,7 @@ function mulberry32(a) {
 const rnd = mulberry32(20261129);
 
 const crateMats = [MAT.crateA, MAT.crateB, MAT.crateC];
+const crateMeshes = [];
 for (let i = 0; i < 16; i++) {
   const ang = rnd() * Math.PI * 2;
   const dist = 6 + rnd() * 13;
@@ -1172,37 +1224,48 @@ for (let i = 0; i < 16; i++) {
   const w = 1.2 + rnd() * 1.8;
   const h = 0.9 + rnd() * 1.5;
   const d = 1.2 + rnd() * 1.8;
-  addBox(w, h, d, x, h / 2, z, crateMats[i % 3], true, (rnd() > 0.5 ? 0 : Math.PI / 2));
+  crateMeshes.push(addBox(w, h, d, x, h / 2, z, crateMats[i % 3], true, (rnd() > 0.5 ? 0 : Math.PI / 2)));
 }
 
 /* 低矮掩体（可跳上去的平台） */
 [[-6, 8], [7, -9], [10, 6], [-9, -6]].forEach(([x, z], i) => {
-  addBox(3.2, 0.55, 2.2, x, 0.275, z, crateMats[(i + 1) % 3], true, 0);
+  crateMeshes.push(addBox(3.2, 0.55, 2.2, x, 0.275, z, crateMats[(i + 1) % 3], true, 0));
 });
 
 /* 斜坡（纯掩体，不可攀爬） */
-addBox(4.5, 1.8, 1.2, 0, 0.9, -14, MAT.crateA, true, Math.PI / 12);
-addBox(4.5, 1.8, 1.2, 0, 0.9, 14, MAT.crateB, true, -Math.PI / 12);
+crateMeshes.push(addBox(4.5, 1.8, 1.2, 0, 0.9, -14, MAT.crateA, true, Math.PI / 12));
+crateMeshes.push(addBox(4.5, 1.8, 1.2, 0, 0.9, 14, MAT.crateB, true, -Math.PI / 12));
+mergeStaticMeshes(crateMeshes, 'crates');
 
-/* 油桶 */
+/* 油桶：重复小道具 -> InstancedMesh（7 桶 = 2 draw call） */
 const barrelGeo = new THREE.CylinderGeometry(0.32, 0.32, 0.95, 14);
 const barrelMat = new THREE.MeshStandardMaterial({ color: 0x5f4636, roughness: 0.72, metalness: 0.45 });
 const barrelBand = new THREE.MeshStandardMaterial({ color: 0xd8b23a, roughness: 0.6, metalness: 0.2 });
-[[-3, -8], [4.2, -6.5], [-7.5, 4], [9, 2.5], [12, -12], [-12, 10], [2, 12]].forEach(([x, z]) => {
-  const b = new THREE.Mesh(barrelGeo, barrelMat);
-  b.position.set(x, 0.475, z);
-  b.castShadow = true;
-  b.receiveShadow = true;
-  scene.add(b);
-  const band = new THREE.Mesh(new THREE.CylinderGeometry(0.325, 0.325, 0.12, 14), barrelBand);
-  band.position.set(x, 0.62, z);
-  scene.add(band);
-  colliders.push({ minX: x - 0.34, maxX: x + 0.34, minY: 0, maxY: 0.95, minZ: z - 0.34, maxZ: z + 0.34 });
-});
+const barrelSpots = [[-3, -8], [4.2, -6.5], [-7.5, 4], [9, 2.5], [12, -12], [-12, 10], [2, 12]];
+{
+  const bodyIM = new THREE.InstancedMesh(barrelGeo, barrelMat, barrelSpots.length);
+  const bandIM = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.325, 0.325, 0.12, 14), barrelBand, barrelSpots.length);
+  const o = new THREE.Object3D();
+  barrelSpots.forEach(([x, z], i) => {
+    o.position.set(x, 0.475, z); o.rotation.set(0, i * 1.7, 0); o.updateMatrix();
+    bodyIM.setMatrixAt(i, o.matrix);
+    o.position.set(x, 0.62, z); o.updateMatrix();
+    bandIM.setMatrixAt(i, o.matrix);
+    colliders.push({ minX: x - 0.34, maxX: x + 0.34, minY: 0, maxY: 0.95, minZ: z - 0.34, maxZ: z + 0.34 });
+  });
+  for (const im of [bodyIM, bandIM]) {
+    im.instanceMatrix.needsUpdate = true;
+    im.castShadow = true;
+    im.receiveShadow = true;
+    im.frustumCulled = false;
+    scene.add(im);
+  }
+}
 
 /* 沙袋墙 */
 const bagGeo = new THREE.BoxGeometry(0.72, 0.26, 0.36);
 const bagMat = new THREE.MeshStandardMaterial({ color: 0x9b8a66, roughness: 1, metalness: 0 });
+const bagMeshes = [];
 function sandbagWall(cx, cz, count, rot) {
   const g = new THREE.Group();
   for (let row = 0; row < 3; row++) {
@@ -1214,6 +1277,7 @@ function sandbagWall(cx, cz, count, rot) {
       bag.castShadow = true;
       bag.receiveShadow = true;
       g.add(bag);
+      bagMeshes.push(bag);
     }
   }
   g.position.set(cx, 0, cz);
@@ -1224,6 +1288,8 @@ function sandbagWall(cx, cz, count, rot) {
 }
 sandbagWall(6, 11, 5, 0);
 sandbagWall(-10, -11, 4, Math.PI / 2);
+// 27 个沙袋 -> 1 个合并 mesh
+mergeStaticMeshes(bagMeshes, 'sandbags');
 
 /* 目标标记 DOM */
 const markerLayer = $('markers');
@@ -1266,6 +1332,7 @@ addRelay(0, 13);
    —— 全部程序化几何，不加载任何外部模型
    ========================================================= */
 const gunGroup = new THREE.Group();   // 动画载具：摆动 / 后坐 / 开镜 / 换弹
+wet.excludeFromReflection(gunGroup);  // viewmodel must not appear in the wet ground
 camera.add(gunGroup);
 scene.add(camera);
 
@@ -2341,23 +2408,26 @@ function spawnTracer(from, to, colorHex) {
 const sparkGeo = new THREE.SphereGeometry(0.09, 6, 6);
 const sparks = makePool(36, () => new THREE.Mesh(sparkGeo, new THREE.MeshBasicMaterial({ color: 0xffd2e6 })));
 
-function spawnSpark(pos, colorHex) {
+function spawnSpark(pos, colorHex, life = 0.16, scl = 1.6) {
   const slot = sparks.find(s => !s.alive) || sparks[0];
   slot.obj.material.color.setHex(colorHex);
   slot.obj.position.copy(pos);
-  slot.obj.scale.setScalar(1);
+  slot.obj.scale.setScalar(scl);
   slot.obj.visible = true;
   slot.alive = true;
   slot.life = 0;
-  slot.maxLife = 0.16;
+  slot.maxLife = life;
+  slot.baseScale = scl;
 }
 
-const orbGeo = new THREE.SphereGeometry(0.16, 8, 8);
+const orbGeo = new THREE.SphereGeometry(0.095, 8, 8);
 const orbs = makePool(40, () => {
   const m = new THREE.Mesh(orbGeo, MAT.orb.clone());
   m.userData.vel = new THREE.Vector3();
   return m;
 });
+const deathFlash = new THREE.PointLight(0xff3d6e, 0, 11, 2);
+scene.add(deathFlash);
 
 /* =========================================================
    5. 输入系统
@@ -2422,6 +2492,15 @@ const player = {
   lastDamage: -999,
   radius: CFG.player.radius,
 };
+
+/* 屏幕震动：受击 / 霰弹枪开火时叠加 */
+const camShake = { t: 0, dur: 1, amp: 0, seed: Math.random() * 10 };
+function addShake(amp, dur = 0.25) {
+  camShake.amp = Math.max(camShake.amp, amp);
+  camShake.dur = Math.max(dur, camShake.t);
+  camShake.t = Math.max(camShake.t, dur);
+  camShake.seed = Math.random() * 10;
+}
 
 let currentWeapon = 0;
 let ammoByWeapon = WEAPONS.map(w => w.mag);
@@ -2543,6 +2622,15 @@ function updatePlayer(dt) {
     camera.position.copy(player.pos);
     camera.position.y -= crouchK * 0.52;
     camera.rotation.set(player.pitch, player.yaw, 0);
+    if (camShake.t > 0) {
+      camShake.t = Math.max(0, camShake.t - dt);
+      const k = camShake.t / Math.max(0.001, camShake.dur);
+      const a = camShake.amp * k * k;
+      const tt = performance.now() * 0.001 * 46 + camShake.seed;
+      camera.position.x += Math.sin(tt * 1.7) * a;
+      camera.position.y += Math.sin(tt * 2.9 + 1.3) * a * 0.8;
+      camera.rotation.z += Math.sin(tt * 1.3 + 0.7) * a * 2.2;
+    }
   }
 
   // ADS 视场角
@@ -2556,7 +2644,7 @@ function updatePlayer(dt) {
   vmPoseUpdate(dt, Math.min(1, player.vel.length() / CFG.player.sprint), player.onGround);
 
   // 回血
-  if (performance.now() / 1000 - player.lastDamage > CFG.regen.delay && player.hp < CFG.player.hp) {
+  if (gameNow() - player.lastDamage > CFG.regen.delay && player.hp < CFG.player.hp) {
     player.hp = Math.min(CFG.player.hp, player.hp + CFG.regen.rate * dt);
     updateHUD();
   }
@@ -2580,13 +2668,17 @@ function damageRelay(r, dmg) {
   }
 }
 
-function damagePlayer(amount) {
+function damagePlayer(amount, src) {
   if (state !== 'playing') return;
   if (window.__god) return;
   player.hp = Math.max(0, player.hp - amount);
-  player.lastDamage = performance.now() / 1000;
+  combatStats.damageTaken += amount;
+  combatStats.hitsTaken = (combatStats.hitsTaken || 0) + (src ? 1 : 0);
+  player.lastDamage = gameNow();
   updateHUD();
   flashDamage();
+  addShake(0.055, 0.34);
+  if (src) showDamageDirection(src);
   audio.hurt();
   if (player.hp <= 0) gameOver();
 }
@@ -2653,7 +2745,7 @@ function reload() {
 function tryShoot() {
   if (state !== 'playing' || reloading) return;
   const w = WEAPONS[currentWeapon];
-  const now = performance.now() / 1000;
+  const now = gameNow();
   const interval = 60 / w.rpm;
   if (now - lastShot < interval) return;
   lastShot = now;
@@ -2665,6 +2757,7 @@ function tryShoot() {
   }
 
   ammo--;
+  combatStats.shots++;
   updateHUD();
   audio.shoot(currentWeapon);
 
@@ -2712,12 +2805,13 @@ function tryShoot() {
 
     for (const e of enemies) {
       if (!e.alive) continue;
-      const center = e.mesh.position.clone().add(new THREE.Vector3(0, 1.05, 0));
+      const ET = ENEMY_TYPES[e.type] || ENEMY_TYPES.rifle;
+      const center = e.mesh.position.clone().add(new THREE.Vector3(0, ET.hitY, 0));
       const to = center.clone().sub(camera.position);
       const proj = to.dot(d);
       if (proj < 0) continue;
       const closest = camera.position.clone().addScaledVector(d, proj);
-      if (closest.distanceTo(center) < 0.85 && proj < hitDist) {
+      if (closest.distanceTo(center) < ET.hitR && proj < hitDist) {
         hitDist = proj;
         hitEnemy = e;
       }
@@ -2741,6 +2835,7 @@ function tryShoot() {
   vmAnim.kickVel += rec / Math.max(0.5, WEAPONS[currentWeapon].mag * 0.02);
   vmAnim.kickVel = Math.min(vmAnim.kickVel, 9);
   vmAnim.kickRotVel -= rec * 0.55;
+  addShake(w.id === 'shotgun' ? 0.055 : (w.id === 'pistol' ? 0.014 : 0.008), w.id === 'shotgun' ? 0.34 : 0.14);
   if (w.id === 'rifle' || w.id === 'shotgun') spawnShell();
   muzzleFlash = 0.055;
 }
@@ -2761,161 +2856,353 @@ function updateWeapon(dt) {
    8. 敌人
    ========================================================= */
 const enemies = [];
+
+/* 三种敌人：基础步枪兵 / 高速侦察兵 / 重装爆发兵 */
+const ENEMY_TYPES = {
+  rifle: {
+    label: '步枪兵', hp: 44, hpPerWave: 5, speed: 3.2, speedPerWave: 0.05,
+    keep: 9, fireGap: 1.55, dmg: 9, projSpeed: 16.5, scale: 1.0,
+    hitR: 0.86, hitY: 1.05, strafe: 0.8, score: 10,
+    body: 0x5d6748, head: 0x3a4033, vest: 0x7c7454, helmet: 0x474d3b,
+    baseEmissive: 0x151a0c, accent: 0xa8ba70, accentEmissive: 0x3a5218, accentI: 0.7,
+    orb: 0xff3d6e, orbScale: 1,
+  },
+  scout: {
+    label: '侦察兵', hp: 24, hpPerWave: 2.5, speed: 5.3, speedPerWave: 0.07,
+    keep: 7.2, fireGap: 1.8, dmg: 6, projSpeed: 20, scale: 0.78,
+    hitR: 0.66, hitY: 0.82, strafe: 1.95, score: 14,
+    body: 0x354a60, head: 0x283746, vest: 0x3e5873, helmet: 0x2d3f51,
+    baseEmissive: 0x061a24, accent: 0x2ee8ff, accentEmissive: 0x18c8f0, accentI: 1.7,
+    orb: 0x2ee8ff, orbScale: 0.8,
+  },
+  heavy: {
+    label: '重装兵', hp: 112, hpPerWave: 12, speed: 1.95, speedPerWave: 0.04,
+    keep: 12.5, fireGap: 2.55, dmg: 10, projSpeed: 13.5, scale: 1.24,
+    hitR: 1.08, hitY: 1.32, strafe: 0.45, score: 24, burst: 3, burstGap: 0.13,
+    body: 0x6b3c2b, head: 0x4a281b, vest: 0x82492f, helmet: 0x532d1f,
+    baseEmissive: 0x220b05, accent: 0xff6a2e, accentEmissive: 0xff3c10, accentI: 1.6,
+    orb: 0xff7a2e, orbScale: 1.35,
+  },
+};
+const ENEMY_KEYS = ['rifle', 'scout', 'heavy'];
+
 const enemyGeo = {
   body: new THREE.BoxGeometry(0.85, 1.15, 0.55),
   head: new THREE.BoxGeometry(0.5, 0.42, 0.5),
   arm: new THREE.BoxGeometry(0.22, 0.75, 0.22),
   leg: new THREE.BoxGeometry(0.26, 0.7, 0.26),
+  accentBar: new THREE.BoxGeometry(0.5, 0.075, 0.03),
+  visor: new THREE.BoxGeometry(0.4, 0.09, 0.03),
+  pad: new THREE.BoxGeometry(0.34, 0.24, 0.5),
+  fin: new THREE.BoxGeometry(0.06, 0.55, 0.28),
 };
 
-function createEnemyMesh(mats) {
+function createEnemyMesh(type) {
+  const T = ENEMY_TYPES[type];
+  const mats = {
+    body: new THREE.MeshStandardMaterial({ color: T.body, roughness: 0.8, metalness: 0.18, emissive: T.baseEmissive, emissiveIntensity: 0.45, envMapIntensity: 0.8 }),
+    head: new THREE.MeshStandardMaterial({ color: T.head, roughness: 0.68, metalness: 0.2, emissive: T.baseEmissive, emissiveIntensity: 0.5, envMapIntensity: 0.8 }),
+    vest: new THREE.MeshStandardMaterial({ color: T.vest, roughness: 0.92, metalness: 0.08, envMapIntensity: 0.6 }),
+    helmet: new THREE.MeshStandardMaterial({ color: T.helmet, roughness: 0.78, metalness: 0.15, envMapIntensity: 0.7 }),
+    accent: new THREE.MeshStandardMaterial({ color: T.accent, emissive: T.accentEmissive, emissiveIntensity: T.accentI, roughness: 0.35, metalness: 0.4 }),
+  };
+  mats.all = [mats.body, mats.head, mats.vest, mats.helmet, mats.accent];
+  mats.baseI = [0.45, 0.5, 0, 0, T.accentI];
+  mats.baseEmissive = [T.baseEmissive, T.baseEmissive, 0, 0, T.accentEmissive];
+
   const g = new THREE.Group();
   const body = new THREE.Mesh(enemyGeo.body, mats.body);
-  body.position.y = 1.0;
-  body.castShadow = true;
+  body.position.y = 1.0; body.castShadow = true;
   const head = new THREE.Mesh(enemyGeo.head, mats.head);
-  head.position.y = 1.78;
-  head.castShadow = true;
+  head.position.y = 1.78; head.castShadow = true;
   const armL = new THREE.Mesh(enemyGeo.arm, mats.body);
   armL.position.set(-0.52, 1.05, 0);
-  const armR = armL.clone();
-  armR.position.x = 0.52;
+  const armR = new THREE.Mesh(enemyGeo.arm, mats.body);
+  armR.position.set(0.52, 1.05, 0);
   const legL = new THREE.Mesh(enemyGeo.leg, mats.body);
   legL.position.set(-0.22, 0.35, 0);
-  const legR = legL.clone();
-  legR.position.x = 0.22;
-  const helmet = new THREE.Mesh(new THREE.BoxGeometry(0.56, 0.18, 0.56), new THREE.MeshStandardMaterial({ color: 0x3a3f30, roughness: 0.8, metalness: 0.1 }));
+  const legR = new THREE.Mesh(enemyGeo.leg, mats.body);
+  legR.position.set(0.22, 0.35, 0);
+  const helmet = new THREE.Mesh(new THREE.BoxGeometry(0.56, 0.18, 0.56), mats.helmet);
   helmet.position.y = 1.94;
-  const vest = new THREE.Mesh(new THREE.BoxGeometry(0.9, 0.62, 0.62), new THREE.MeshStandardMaterial({ color: 0x6b6448, roughness: 0.95, metalness: 0.05 }));
+  const vest = new THREE.Mesh(new THREE.BoxGeometry(0.9, 0.62, 0.62), mats.vest);
   vest.position.y = 1.02;
-  g.add(body, head, armL, armR, legL, legR, helmet, vest);
-  return g;
+  const chest = new THREE.Mesh(enemyGeo.accentBar, mats.accent);
+  chest.position.set(0, 1.24, 0.29);
+  const visor = new THREE.Mesh(enemyGeo.visor, mats.accent);
+  visor.position.set(0, 1.8, 0.26);
+  g.add(body, head, armL, armR, legL, legR, helmet, vest, chest, visor);
+
+  if (type === 'scout') {
+    // 背部两片发光稳定翼，剪影更窄更轻
+    const finL = new THREE.Mesh(enemyGeo.fin, mats.accent);
+    finL.position.set(-0.42, 1.42, -0.18); finL.rotation.z = 0.3;
+    const finR = new THREE.Mesh(enemyGeo.fin, mats.accent);
+    finR.position.set(0.42, 1.42, -0.18); finR.rotation.z = -0.3;
+    g.add(finL, finR);
+  } else if (type === 'heavy') {
+    // 肩甲 + 胸口发光核心，剪影更宽
+    const padL = new THREE.Mesh(enemyGeo.pad, mats.vest);
+    padL.position.set(-0.62, 1.55, 0);
+    const padR = new THREE.Mesh(enemyGeo.pad, mats.vest);
+    padR.position.set(0.62, 1.55, 0);
+    const core = new THREE.Mesh(new THREE.SphereGeometry(0.11, 8, 8), mats.accent);
+    core.position.set(0, 1.02, 0.34);
+    g.add(padL, padR, core);
+  }
+
+  g.scale.setScalar(T.scale);
+  return { mesh: g, mats, parts: { armL, armR, legL, legR } };
 }
 
-function spawnEnemy(wave) {
-  const mats = { body: MAT.enemy.clone(), head: MAT.enemyHead.clone() };
-  const mesh = createEnemyMesh(mats);
-  const edge = Math.floor(Math.random() * 4);
-  const spread = CFG.arena - 3;
-  let x = 0, z = 0;
-  if (edge === 0) { x = (Math.random() * 2 - 1) * spread; z = -spread; }
-  if (edge === 1) { x = (Math.random() * 2 - 1) * spread; z = spread; }
-  if (edge === 2) { x = -spread; z = (Math.random() * 2 - 1) * spread; }
-  if (edge === 3) { x = spread; z = (Math.random() * 2 - 1) * spread; }
+/* 每波按比例编成队列：wave2 起侦察兵，wave3 起重装兵 */
+function buildWaveQueue(w) {
+  const n = CFG.wave.base + CFG.wave.step * w;
+  const heavyN = w >= 3 ? Math.max(1, Math.round(n * 0.15)) + (w >= 5 ? 1 : 0) : 0;
+  const scoutN = w >= 2 ? Math.max(1, Math.round(n * 0.28)) : 0;
+  const rifleN = Math.max(0, n - heavyN - scoutN);
+  const q = [];
+  for (let i = 0; i < rifleN; i++) q.push('rifle');
+  for (let i = 0; i < scoutN; i++) q.push('scout');
+  for (let i = 0; i < heavyN; i++) q.push('heavy');
+  for (let i = q.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [q[i], q[j]] = [q[j], q[i]];
+  }
+  return q;
+}
+let spawnQueue = [];
+
+function spawnEnemy(wave, type = 'rifle', px, pz) {
+  const T = ENEMY_TYPES[type] || ENEMY_TYPES.rifle;
+  const built = createEnemyMesh(type);
+  const mesh = built.mesh;
+  let x = px, z = pz;
+  if (px === undefined || pz === undefined) {
+    const spread = CFG.arena - 3;
+    // 出生点不能落在集装箱/道具内部，否则 AI 会被卡死
+    for (let attempt = 0; attempt < 24; attempt++) {
+      const edge = Math.floor(Math.random() * 4);
+      x = 0; z = 0;
+      if (edge === 0) { x = (Math.random() * 2 - 1) * spread; z = -spread; }
+      if (edge === 1) { x = (Math.random() * 2 - 1) * spread; z = spread; }
+      if (edge === 2) { x = -spread; z = (Math.random() * 2 - 1) * spread; }
+      if (edge === 3) { x = spread; z = (Math.random() * 2 - 1) * spread; }
+      if (!enemyBlocked(x, z, 1.0)) break;
+    }
+    if (enemyBlocked(x, z, 1.0)) {
+      for (let a = 0; a < 48; a++) {
+        const ang = (a / 48) * Math.PI * 2;
+        const rr = CFG.arena - 6;
+        const cx2 = Math.cos(ang) * rr, cz2 = Math.sin(ang) * rr;
+        if (!enemyBlocked(cx2, cz2, 1.0)) { x = cx2; z = cz2; break; }
+      }
+    }
+  }
   mesh.position.set(x, 0, z);
+  mesh.rotation.y = Math.atan2(player.pos.x - x, player.pos.z - z);
   scene.add(mesh);
 
-  const hp = CFG.enemy.hp + (wave - 1) * 6;
+  const hp = Math.round(T.hp + Math.max(0, wave - 1) * T.hpPerWave);
   enemies.push({
-    mesh,
-    mats,
+    type, mesh,
+    mats: built.mats,
+    parts: built.parts,
     flash: 0,
     hp,
     maxHp: hp,
     alive: true,
-    nextShot: performance.now() / 1000 + 0.8 + Math.random() * 1.2,
+    deathT: 0,
+    fallDir: Math.random() > 0.5 ? 1 : -1,
+    nextShot: gameNow() + 0.8 + Math.random() * 1.2,
+    burstLeft: 0,
     strafeDir: Math.random() > 0.5 ? 1 : -1,
     strafeTimer: 0,
     walkPhase: Math.random() * 10,
+    blockT: 0,
+    detourT: 0,
+    detour: new THREE.Vector3(),
   });
 }
 
+const combatStats = { shots: 0, hits: 0, kills: 0, damageTaken: 0, hitsTaken: 0, byType: { rifle: 0, scout: 0, heavy: 0 } };
+function resetCombatStats() {
+  combatStats.shots = 0; combatStats.hits = 0; combatStats.kills = 0;
+  combatStats.damageTaken = 0; combatStats.hitsTaken = 0;
+  combatStats.byType = { rifle: 0, scout: 0, heavy: 0 };
+}
+
 function damageEnemy(enemy, dmg) {
+  if (!enemy.alive) return;
+  combatStats.hits++;
   enemy.hp -= dmg;
-  enemy.flash = 0.14;
+  enemy.flash = 0.16;
   flashCrosshair();
   audio.hit();
   if (enemy.hp <= 0 && enemy.alive) killEnemy(enemy);
 }
 
 function killEnemy(enemy) {
+  if (!enemy.alive) return;
   enemy.alive = false;
-  score += 10 + (wave - 1) * 2;
+  const T = ENEMY_TYPES[enemy.type];
+  score += T.score + (wave - 1) * 2;
+  combatStats.kills++;
+  combatStats.byType[enemy.type]++;
+  totalKills++;
   updateHUD();
-  for (let i = 0; i < 4; i++) {
-    const off = new THREE.Vector3((Math.random() - 0.5) * 1.2, 0.7 + Math.random() * 1.2, (Math.random() - 0.5) * 1.2);
-    spawnSpark(enemy.mesh.position.clone().add(off), i % 2 ? 0x22e6ff : 0xff5ea8);
+  const burstN = enemy.type === 'heavy' ? 12 : (enemy.type === 'scout' ? 7 : 8);
+  const p = enemy.mesh.position;
+  for (let i = 0; i < burstN; i++) {
+    const off = new THREE.Vector3((Math.random() - 0.5) * 1.3, 0.7 + Math.random() * 1.4, (Math.random() - 0.5) * 1.3);
+    spawnSpark(p.clone().add(off), i % 3 ? T.orb : 0xffd2e6, 0.5, 2.3);
   }
-  scene.remove(enemy.mesh);
+  deathFlash.position.set(p.x, 1.2 * T.scale, p.z);
+  deathFlash.intensity = enemy.type === 'heavy' ? 26 : 16;
+  deathFlash.color.setHex(T.orb);
+  // 保留尸体做倒下 + 淡出
+  for (const m of enemy.mats.all) { m.transparent = true; m.depthWrite = false; }
   audio.kill();
 }
 
 function updateEnemies(dt) {
-  const now = performance.now() / 1000;
+  const now = gameNow();
+  deathFlash.intensity *= Math.exp(-9 * dt);
   for (const e of enemies) {
-    if (!e.alive) continue;
+    if (!e.alive) {
+      // 死亡：向后倒地 + 淡出（约 1.25s 后移除）
+      if (!window.__deathHold) e.deathT += dt;
+      const k = Math.min(1, e.deathT / 0.9);
+      const ease = k * k * (3 - 2 * k);
+      e.mesh.rotation.x = e.fallDir * Math.PI * 0.47 * ease;
+      e.mesh.position.y = -0.12 * ease * ease;
+      const fade = 1 - Math.max(0, (e.deathT - 0.75) / 0.8);
+      for (const m of e.mats.all) m.opacity = Math.max(0, fade);
+      continue;
+    }
+    const T = ENEMY_TYPES[e.type];
+    if (window.__freezeAI) continue;
     const toPlayer = player.pos.clone().sub(e.mesh.position);
     toPlayer.y = 0;
     const dist = toPlayer.length();
     const dir = dist > 0.001 ? toPlayer.clone().normalize() : new THREE.Vector3();
 
-    // 期望位置：保持距离
+    // 期望位置：保持各类型距离
     let move = new THREE.Vector3();
-    if (dist > CFG.enemy.keep + 1.5) move.add(dir);
-    else if (dist < CFG.enemy.keep - 2) move.sub(dir);
+    if (dist > T.keep + 1.5) move.add(dir);
+    else if (dist < T.keep - 2) move.sub(dir);
 
-    // 侧移
+    // 侧移：侦察兵大幅横切，重装兵缓慢
     e.strafeTimer -= dt;
     if (e.strafeTimer <= 0) {
       e.strafeDir *= -1;
-      e.strafeTimer = 1.4 + Math.random() * 1.6;
+      e.strafeTimer = (e.type === 'scout' ? 0.75 : 1.4) + Math.random() * (e.type === 'scout' ? 0.7 : 1.6);
     }
-    const side = new THREE.Vector3(-dir.z, 0, dir.x).multiplyScalar(e.strafeDir * 0.8);
+    const side = new THREE.Vector3(-dir.z, 0, dir.x).multiplyScalar(e.strafeDir * T.strafe);
     move.add(side);
 
+    // 同类轻推，避免叠在一起挡住剪影
+    for (const o of enemies) {
+      if (o === e || !o.alive) continue;
+      const dx = e.mesh.position.x - o.mesh.position.x;
+      const dz = e.mesh.position.z - o.mesh.position.z;
+      const d2 = dx * dx + dz * dz;
+      if (d2 > 0.001 && d2 < 1.7) {
+        const inv = 1 / Math.sqrt(d2);
+        move.x += dx * inv * 0.6;
+        move.z += dz * inv * 0.6;
+      }
+    }
+
+    if (e.detourT > 0) {
+      e.detourT -= dt;
+      move.copy(e.detour);
+    }
     if (move.lengthSq() > 0) move.normalize();
 
-    const speed = CFG.enemy.speed * (1 + (wave - 1) * 0.06);
+    const speed = T.speed * (1 + Math.min(0.45, (wave - 1) * T.speedPerWave));
+    const oldX = e.mesh.position.x, oldZ = e.mesh.position.z;
     const nx = e.mesh.position.x + move.x * speed * dt;
     const nz = e.mesh.position.z + move.z * speed * dt;
+    const rad = 0.55 * T.scale;
 
-    // 简单避障：撞上就试单轴
-    if (!enemyBlocked(nx, e.mesh.position.z)) e.mesh.position.x = nx;
-    if (!enemyBlocked(e.mesh.position.x, nz)) e.mesh.position.z = nz;
+    if (!enemyBlocked(nx, e.mesh.position.z, rad)) e.mesh.position.x = nx;
+    if (!enemyBlocked(e.mesh.position.x, nz, rad)) e.mesh.position.z = nz;
 
     const lim = CFG.arena - 1.4;
     e.mesh.position.x = Math.max(-lim, Math.min(lim, e.mesh.position.x));
     e.mesh.position.z = Math.max(-lim, Math.min(lim, e.mesh.position.z));
 
+    // 卡住检测：贴着箱子/角落时换垂直方向绕行
+    const moved = Math.hypot(e.mesh.position.x - oldX, e.mesh.position.z - oldZ);
+    if (moved < speed * dt * 0.3) e.blockT += dt; else e.blockT = Math.max(0, e.blockT - dt * 2);
+    if (e.blockT > 0.9 && e.detourT <= 0) {
+      e.blockT = 0;
+      e.detourT = 1.0;
+      const s = Math.random() > 0.5 ? 1 : -1;
+      e.detour.set(-move.z * s, 0, move.x * s);
+    }
+
     // 面向玩家
     e.mesh.rotation.y = Math.atan2(dir.x, dir.z);
 
-    // 命中闪光衰减
+    // 命中闪光：短暂白粉色自发光脉冲
     if (e.flash > 0) {
-      e.flash = Math.max(0, e.flash - dt);
-      const k = 1 + (e.flash / 0.14) * 7;
-      e.mats.body.emissiveIntensity = k;
-      e.mats.head.emissiveIntensity = k;
+      if (!window.__flashHold) e.flash = Math.max(0, e.flash - dt);
+      const k = e.flash / 0.16;
+      e.mats.all.forEach((m, i) => {
+        m.emissive.setHex(0xff7196);
+        m.emissiveIntensity = 1.0 + k * 3.6 + (i === 4 ? 0.8 : 0);
+      });
+    } else {
+      e.mats.all.forEach((m, i) => {
+        m.emissive.setHex(e.mats.baseEmissive[i]);
+        m.emissiveIntensity = e.mats.baseI[i];
+      });
     }
 
-    // 走路摆动
-    e.walkPhase += dt * 7;
-    const swing = Math.sin(e.walkPhase) * 0.12;
-    e.mesh.children[2].rotation.x = swing;
-    e.mesh.children[3].rotation.x = -swing;
+    // 走路摆动（侦察兵快、重装慢）
+    e.walkPhase += dt * (e.type === 'scout' ? 11 : (e.type === 'heavy' ? 4.4 : 7));
+    const swing = Math.sin(e.walkPhase) * (e.type === 'heavy' ? 0.08 : 0.12);
+    e.parts.armL.rotation.x = swing;
+    e.parts.armR.rotation.x = -swing;
+    e.parts.legL.rotation.x = -swing;
+    e.parts.legR.rotation.x = swing;
 
-    // 射击（需要视线）
+    // 射击（需要视线；重装兵三连发）
     if (dist < 34 && now > e.nextShot) {
-      const origin = e.mesh.position.clone().add(new THREE.Vector3(0, 1.35, 0));
+      const origin = e.mesh.position.clone().add(new THREE.Vector3(0, 1.35 * T.scale, 0));
       const aim = player.pos.clone().sub(origin).normalize();
       const blocked = wallHitDistance(origin, aim) < origin.distanceTo(player.pos) - 0.6;
       if (!blocked) {
-        fireOrb(origin, aim);
-        e.nextShot = now + CFG.enemy.fireGap + Math.random() * 0.6;
+        fireOrb(origin, aim, { dmg: T.dmg, color: T.orb, scale: T.orbScale, speed: T.projSpeed });
+        if (T.burst) {
+          if (e.burstLeft > 0) {
+            e.burstLeft--;
+            e.nextShot = now + T.burstGap;
+          } else {
+            e.burstLeft = T.burst - 1;
+            e.nextShot = now + T.fireGap * (0.85 + Math.random() * 0.35);
+          }
+        } else {
+          e.nextShot = now + T.fireGap * (0.85 + Math.random() * 0.35);
+        }
       } else {
         e.nextShot = now + 0.5;
       }
     }
   }
 
-  // 清理死亡
+  // 清理尸体
   for (let i = enemies.length - 1; i >= 0; i--) {
-    if (!enemies[i].alive) enemies.splice(i, 1);
+    if (!enemies[i].alive && enemies[i].deathT > 1.6) {
+      scene.remove(enemies[i].mesh);
+      enemies.splice(i, 1);
+    }
   }
 }
 
-function enemyBlocked(x, z) {
-  const r = 0.6;
+function enemyBlocked(x, z, r = 0.6) {
   for (const c of colliders) {
     if (c.maxY < 0.6) continue;
     const cx = Math.max(c.minX, Math.min(x, c.maxX));
@@ -2926,12 +3213,15 @@ function enemyBlocked(x, z) {
   return false;
 }
 
-function fireOrb(origin, dir) {
+function fireOrb(origin, dir, opts = {}) {
   const slot = orbs.find(o => !o.alive) || orbs[0];
   slot.obj.position.copy(origin);
-  slot.obj.userData.vel.copy(dir).multiplyScalar(CFG.enemy.projSpeed);
+  slot.obj.userData.vel.copy(dir).multiplyScalar(opts.speed ?? 15);
+  slot.obj.material.color.setHex(opts.color ?? 0xff3d6e);
+  slot.obj.scale.setScalar(opts.scale ?? 1);
   slot.obj.visible = true;
   slot.alive = true;
+  slot.dmg = opts.dmg ?? 8;
   slot.life = 0;
   slot.maxLife = 4;
   audio.enemyShoot();
@@ -2960,7 +3250,7 @@ function updateOrbs(dt) {
     if (d < 0.75) {
       o.alive = false; o.obj.visible = false;
       spawnSpark(p, 0xff3d6e);
-      damagePlayer(CFG.enemy.dmg);
+      damagePlayer(o.dmg ?? 8, p);
     }
   }
 }
@@ -2996,6 +3286,8 @@ function startGame(forceNoLock = false) {
 
   score = 0;
   wave = 1;
+  resetCombatStats();
+  lastShot = 0;
   totalKills = 0;
   relaysDown = 0;
   victory = false;
@@ -3010,7 +3302,8 @@ function startGame(forceNoLock = false) {
     scene.remove(extraction.light);
     extraction = null;
   }
-  pendingSpawns = CFG.wave.base + CFG.wave.step;
+  spawnQueue = buildWaveQueue(wave);
+  pendingSpawns = spawnQueue.length;
   spawnTimer = 0.6;
   intermission = 0;
   state = 'playing';
@@ -3096,7 +3389,8 @@ function winGame() {
 
 function nextWave() {
   wave++;
-  pendingSpawns = CFG.wave.base + wave * CFG.wave.step;
+  spawnQueue = buildWaveQueue(wave);
+  pendingSpawns = spawnQueue.length;
   spawnTimer = 0.5;
   banner('WAVE ' + wave, 1.5);
   audio.wave();
@@ -3115,7 +3409,7 @@ function updateWaves(dt) {
   if (pendingSpawns > 0) {
     spawnTimer -= dt;
     if (spawnTimer <= 0 && alive < CFG.wave.maxAlive) {
-      spawnEnemy(wave);
+      spawnEnemy(wave, spawnQueue.shift() || 'rifle');
       pendingSpawns--;
       spawnTimer = CFG.wave.spawnGap;
     }
@@ -3134,6 +3428,7 @@ function banner(text, duration = 1.2) {
 }
 
 function updateHUD() {
+  if (typeof window.__simClock === 'number') return;
   const hpPct = Math.max(0, player.hp / CFG.player.hp) * 100;
   $('hpFill').style.width = hpPct + '%';
   $('hpNum').textContent = String(Math.ceil(player.hp));
@@ -3185,6 +3480,31 @@ const lowVignette = document.createElement('div');
 lowVignette.style.cssText = 'position:fixed;inset:0;pointer-events:none;box-shadow:inset 0 0 140px 50px rgba(255,45,111,.5);opacity:0;transition:opacity .4s;z-index:8';
 document.body.appendChild(lowVignette);
 
+/* 定向受击指示：红色弧线指向伤害来源 */
+const dmgDirEl = document.createElement('div');
+dmgDirEl.style.cssText = 'position:fixed;left:50%;top:50%;width:380px;height:380px;margin:-190px 0 0 -190px;pointer-events:none;z-index:10;opacity:0;will-change:transform,opacity';
+const dmgArc = document.createElement('div');
+dmgArc.style.cssText = 'position:absolute;inset:0;border-radius:50%;background:conic-gradient(from -32deg, rgba(255,30,66,0) 0deg, rgba(255,30,66,1) 32deg, rgba(255,30,66,0) 64deg);-webkit-mask:radial-gradient(circle at 50% 50%, transparent 0 122px, #000 128px 150px, transparent 158px);filter:blur(.4px)';
+dmgDirEl.appendChild(dmgArc);
+document.body.appendChild(dmgDirEl);
+
+function showDamageDirection(src) {
+  const dx = src.x - player.pos.x;
+  const dz = src.z - player.pos.z;
+  if (Math.abs(dx) + Math.abs(dz) < 0.001) return;
+  const sourceYaw = Math.atan2(-dx, -dz);
+  let rel = sourceYaw - player.yaw;
+  rel = Math.atan2(Math.sin(rel), Math.cos(rel));
+  dmgDirEl.style.transition = 'none';
+  dmgDirEl.style.opacity = '0.95';
+  dmgDirEl.style.transform = 'rotate(' + (-rel * 180 / Math.PI) + 'deg)';
+  requestAnimationFrame(() => {
+    if (window.__dirHold) return;
+    dmgDirEl.style.transition = 'opacity .7s ease-out';
+    dmgDirEl.style.opacity = '0';
+  });
+}
+
 function flashDamage() {
   damageVignette.style.transition = 'none';
   damageVignette.style.opacity = '1';
@@ -3223,6 +3543,7 @@ const audio = (() => {
   }
 
   function noise(duration, filterFreq, peak = 0.6) {
+    if (window.__muteAudio) return;
     const size = Math.floor(ctx.sampleRate * duration);
     const buffer = ctx.createBuffer(1, size, ctx.sampleRate);
     const data = buffer.getChannelData(0);
@@ -3238,6 +3559,7 @@ const audio = (() => {
   }
 
   function tone(freq, duration, type = 'sine', peak = 0.4, slideTo = null) {
+    if (window.__muteAudio) return;
     const osc = ctx.createOscillator();
     osc.type = type;
     osc.frequency.setValueAtTime(freq, ctx.currentTime);
@@ -3360,7 +3682,7 @@ function animate() {
     if (!s.alive) continue;
     s.life += dt;
     const k = 1 - s.life / s.maxLife;
-    s.obj.scale.setScalar(Math.max(0.01, k * 1.2));
+    s.obj.scale.setScalar(Math.max(0.01, k * (s.baseScale ?? 1.2)));
     if (s.life >= s.maxLife) { s.alive = false; s.obj.visible = false; }
   }
 
@@ -3457,16 +3779,25 @@ window.__game = {
     weapon: WEAPONS[currentWeapon].id,
     mag: WEAPONS[currentWeapon].mag,
     enemies: enemies.filter(e => e.alive).length,
+    types: {
+      rifle: enemies.filter(e => e.alive && e.type === 'rifle').length,
+      scout: enemies.filter(e => e.alive && e.type === 'scout').length,
+      heavy: enemies.filter(e => e.alive && e.type === 'heavy').length,
+    },
+    dying: enemies.filter(e => !e.alive).length,
+    kills: combatStats.kills,
+    damageTaken: combatStats.damageTaken,
     pendingSpawns, intermission,
     pos: player.pos.toArray().map(n => +n.toFixed(2)),
   }),
   enemies: () => enemies.filter(e => e.alive).map((e, i) => ({
-    i, hp: e.hp, pos: e.mesh.position.toArray().map(n => +n.toFixed(2)),
+    i, type: e.type, hp: e.hp, maxHp: e.maxHp, pos: e.mesh.position.toArray().map(n => +n.toFixed(2)),
   })),
   aimAt: (index = 0) => {
     const e = enemies.filter(x => x.alive)[index];
     if (!e) return false;
-    const target = e.mesh.position.clone().add(new THREE.Vector3(0, 1.05, 0));
+    const ET = ENEMY_TYPES[e.type] || ENEMY_TYPES.rifle;
+    const target = e.mesh.position.clone().add(new THREE.Vector3(0, ET.hitY, 0));
     const d = target.clone().sub(camera.position);
     player.yaw = Math.atan2(-d.x, -d.z);
     player.pitch = Math.asin(THREE.MathUtils.clamp(d.y / d.length(), -1, 1));
@@ -3474,6 +3805,13 @@ window.__game = {
     return true;
   },
   fire: () => tryShoot(),
+  fireNow: () => { lastShot = 0; tryShoot(); return { ammo, reloading }; },
+  hitEnemy: (i = 0, n = 999) => {
+    const e = enemies.filter(x => x.alive)[i];
+    if (!e) return false;
+    damageEnemy(e, n);
+    return true;
+  },
   debugShot: () => {
     camera.updateMatrixWorld(true);
     const d = new THREE.Vector3();
@@ -3482,7 +3820,8 @@ window.__game = {
     const hits = [];
     enemies.forEach((e, i) => {
       if (!e.alive) return;
-      const c = e.mesh.position.clone().add(new THREE.Vector3(0, 1.05, 0));
+      const ET = ENEMY_TYPES[e.type] || ENEMY_TYPES.rifle;
+      const c = e.mesh.position.clone().add(new THREE.Vector3(0, ET.hitY, 0));
       const t = c.clone().sub(camera.position);
       const proj = t.dot(d);
       const closest = camera.position.clone().addScaledVector(d, proj);
@@ -3496,7 +3835,7 @@ window.__game = {
   setHip: (x, y, z, rx, ry, rz) => { const h = activeVM.hip; h.pos[0]=x; h.pos[1]=y; h.pos[2]=z; if (rx!==undefined) { h.rot[0]=rx; h.rot[1]=ry; h.rot[2]=rz; } },
   vm: () => ({ active: activeVM.id, aim: +vmAnim.aim.toFixed(3), pos: gunGroup.position.toArray().map(n => +n.toFixed(3)) }),
   vmBone: (name) => { const o = activeVM.group.getObjectByName(name); return o ? o.getWorldPosition(new THREE.Vector3()).toArray() : null; },
-  damagePlayer: (n = 10) => damagePlayer(n),
+  damagePlayer: (n = 10, sx, sz) => damagePlayer(n, sx === undefined ? undefined : new THREE.Vector3(sx, 1.2, sz)),
   relays: () => relays.map((r, i) => ({ i, alive: r.alive, hp: r.hp })),
   hurtRelay: (i, n = 200) => { const r = relays[i]; if (r) damageRelay(r, n); },
   teleport: (x, z) => { player.pos.set(x, CFG.player.eye, z); },
@@ -3518,7 +3857,181 @@ window.__game = {
     camera.rotation.set(player.pitch, player.yaw, 0);
     return true;
   },
-  spawnWaveNow: () => { pendingSpawns = 2; spawnTimer = 0; },
+  spawnWaveNow: () => { spawnQueue = buildWaveQueue(wave); pendingSpawns = spawnQueue.length; spawnTimer = 0; },
+  spawnType: (type = 'rifle', x = 0, z = -6) => { spawnEnemy(wave, type, x, z); return true; },
+  setWave: (n = 1) => {
+    wave = Math.max(1, Math.floor(n));
+    spawnQueue = buildWaveQueue(wave);
+    pendingSpawns = spawnQueue.length;
+    spawnTimer = 0;
+    intermission = 0;
+    updateHUD();
+    return wave;
+  },
+  clearEnemies: () => { enemies.forEach(e => scene.remove(e.mesh)); enemies.length = 0; pendingSpawns = 0; spawnQueue = []; return true; },
+  clearOrbs: () => { orbs.forEach(o => { o.alive = false; o.obj.visible = false; }); return true; },
+  combat: () => ({ ...combatStats, byType: { ...combatStats.byType } }),
+  setGod: (v) => { window.__god = !!v; return window.__god; },
+  freeze: (v) => { window.__freezeAI = !!v; return window.__freezeAI; },
+  debugStep: (sec = 1) => {
+    const n = Math.min(1200, Math.round(sec * 60));
+    for (let i = 0; i < n; i++) updateEnemies(1 / 60);
+    return n;
+  },
+  holdFlash: (v) => { window.__flashHold = !!v; return window.__flashHold; },
+  holdDeath: (v) => { window.__deathHold = !!v; return window.__deathHold; },
+  holdDir: (v) => { window.__dirHold = !!v; if (!v) dmgDirEl.style.opacity = '0'; return window.__dirHold; },
+  showDir: (sx, sz) => { showDamageDirection(new THREE.Vector3(sx, 1.2, sz)); return dmgDirEl.style.transform; },
+  hideBanner: () => { bannerTimer = 0; $('banner').classList.remove('on'); return true; },
+  camOffset: () => camera.position.clone().sub(player.pos).toArray().map(n => +n.toFixed(4)),
+  aimNearest: () => {
+    let best = null, bd = Infinity;
+    for (const e of enemies) {
+      if (!e.alive) continue;
+      const ET = ENEMY_TYPES[e.type] || ENEMY_TYPES.rifle;
+      const c = e.mesh.position.clone().add(new THREE.Vector3(0, ET.hitY, 0));
+      const d = c.clone().sub(camera.position);
+      const dist = d.length();
+      const wd = wallHitDistance(camera.position, d.clone().normalize());
+      if (wd < dist - 0.35) continue;
+      if (dist < bd) { bd = dist; best = e; }
+    }
+    if (!best) return false;
+    const ET = ENEMY_TYPES[best.type] || ENEMY_TYPES.rifle;
+    const c = best.mesh.position.clone().add(new THREE.Vector3(0, ET.hitY, 0));
+    const d = c.clone().sub(camera.position);
+    player.yaw = Math.atan2(-d.x, -d.z);
+    player.pitch = Math.asin(THREE.MathUtils.clamp(d.y / d.length(), -1, 1));
+    camera.rotation.set(player.pitch, player.yaw, 0);
+    camera.updateMatrixWorld(true);
+    return true;
+  },
+  balanceRun: (opts = {}) => {
+    const maxSeconds = opts.maxSeconds ?? 900;
+    const maxWave = opts.maxWave ?? 5;
+    const dt = 1 / 60;
+    startGame(true);
+    const log = [];
+    const samples = [];
+    const startInfo = { hp: player.hp, wave, kills: combatStats.kills, taken: combatStats.damageTaken };
+    let t = 0, lastWave = wave, strafeT = 0, dir = 1, waveStartT = 0, waveStartTaken = combatStats.damageTaken;
+    let avoidT = 0, stuckT = 0, lastPX = player.pos.x, lastPZ = player.pos.z;
+    const prevMute = window.__muteAudio;
+    window.__muteAudio = true;
+    let hunting = false;
+
+    const aim = () => {
+      let best = null, bd = Infinity;
+      for (const e of enemies) {
+        if (!e.alive) continue;
+        const ET = ENEMY_TYPES[e.type] || ENEMY_TYPES.rifle;
+        const c = e.mesh.position.clone().add(new THREE.Vector3(0, ET.hitY, 0));
+        const d = c.clone().sub(camera.position);
+        const dist = d.length();
+        const wd = wallHitDistance(camera.position, d.clone().normalize());
+        if (wd < dist - 0.35) continue;
+        if (dist < bd) { bd = dist; best = e; }
+      }
+      if (!best) {
+        // 没有可见目标：转向最近的敌人并向前搜索（模拟玩家清角落）
+        for (const e of enemies) {
+          if (!e.alive) continue;
+          const d = e.mesh.position.distanceTo(player.pos);
+          if (d < bd) { bd = d; best = e; }
+        }
+        if (!best) { hunting = false; return false; }
+        hunting = true;
+        const ET = ENEMY_TYPES[best.type] || ENEMY_TYPES.rifle;
+        const c = best.mesh.position.clone().add(new THREE.Vector3(0, ET.hitY, 0));
+        const d = c.clone().sub(camera.position);
+        player.yaw = Math.atan2(-d.x, -d.z);
+        player.pitch = Math.asin(THREE.MathUtils.clamp(d.y / d.length(), -1, 1));
+        camera.rotation.set(player.pitch, player.yaw, 0);
+        camera.updateMatrixWorld(true);
+        return false;
+      }
+      hunting = false;
+      const ET = ENEMY_TYPES[best.type] || ENEMY_TYPES.rifle;
+      const c = best.mesh.position.clone().add(new THREE.Vector3(0, ET.hitY, 0));
+      const d = c.clone().sub(camera.position);
+      player.yaw = Math.atan2(-d.x, -d.z);
+      player.pitch = Math.asin(THREE.MathUtils.clamp(d.y / d.length(), -1, 1));
+      camera.rotation.set(player.pitch, player.yaw, 0);
+      camera.updateMatrixWorld(true);
+      return true;
+    };
+
+    while (state === 'playing' && t < maxSeconds && wave <= maxWave) {
+      window.__simClock = t;
+      if (avoidT > 0) avoidT -= dt; else aim();
+      if (WEAPONS[currentWeapon].id !== 'rifle') switchWeapon(1);
+      if (ammo <= 0 && !reloading) reload();
+      if (ads) ads = false;
+      tryShoot();
+      strafeT += dt;
+      if (strafeT > 1.7) { strafeT = 0; dir = -dir; }
+      keys.KeyW = avoidT > 0 || hunting;
+      const hb = Math.floor(t / 2) % 2 === 0;
+      keys.KeyA = hunting ? hb : dir < 0;
+      keys.KeyD = hunting ? !hb : dir > 0;
+      updatePlayer(dt);
+      updateWeapon(dt);
+      updateWaves(dt);
+      updateEnemies(dt);
+      updateOrbs(dt);
+      const px = player.pos.x, pz = player.pos.z;
+      if (avoidT <= 0) {
+        if (hunting && Math.hypot(px - lastPX, pz - lastPZ) < 0.01) stuckT += dt;
+        else stuckT = 0;
+        if (stuckT > 1.2) {
+          avoidT = 1.0; stuckT = 0;
+          player.yaw += (Math.random() < 0.5 ? 1 : -1) * 1.3;
+        }
+      }
+      lastPX = px; lastPZ = pz;
+      t += dt;
+      if (Math.floor(t / 2) !== Math.floor((t - dt) / 2)) {
+        samples.push({
+          t: +t.toFixed(1), wave, hp: Math.round(player.hp),
+          alive: enemies.filter(e => e.alive).length,
+          scout: enemies.filter(e => e.alive && e.type === 'scout').length,
+          heavy: enemies.filter(e => e.alive && e.type === 'heavy').length,
+          pending: pendingSpawns, dmg: combatStats.damageTaken,
+          pos: [+player.pos.x.toFixed(1), +player.pos.z.toFixed(1)],
+        });
+      }
+      if (wave !== lastWave) {
+        log.push({
+          wave: lastWave, hp: Math.round(player.hp), t: +t.toFixed(1),
+          took: combatStats.damageTaken - waveStartTaken, kills: combatStats.kills,
+        });
+        lastWave = wave;
+        waveStartT = t;
+        waveStartTaken = combatStats.damageTaken;
+      }
+      if (wave === maxWave && pendingSpawns === 0 && enemies.every(e => !e.alive)) {
+        log.push({
+          wave: maxWave, hp: Math.round(player.hp), t: +t.toFixed(1),
+          took: combatStats.damageTaken - waveStartTaken, kills: combatStats.kills, cleared: true,
+        });
+        break;
+      }
+    }
+    keys.KeyA = false; keys.KeyD = false; keys.KeyW = false;
+    delete window.__simClock;
+    window.__muteAudio = prevMute;
+    updateHUD();
+    return {
+      start: startInfo,
+      end: { wave, hp: Math.round(player.hp), kills: combatStats.kills, taken: combatStats.damageTaken, state },
+      seconds: +t.toFixed(1),
+      cleared: state === 'playing' && wave === maxWave,
+      log,
+      samples,
+    };
+  },
+  queue: () => spawnQueue.slice(),
+  config: () => ENEMY_TYPES,
   sceneInfo: () => ({ colliders: colliders.length, tracerPool: tracers.length, orbPool: orbs.length }),
   air: () => air,
   dist: () => dist,
@@ -3537,7 +4050,9 @@ window.__game = {
   grade: () => gradePass.uniforms,
   vig: (on) => { const v = document.getElementById('vignette'); if (v) v.style.display = on ? '' : 'none'; },
   flare: (v) => { flareU.uFlareStrength.value = v; return v; },
-  three: { THREE, scene, camera, renderer, gunGroup, vms },
+  three: { THREE, scene, camera, renderer, composer, bloom, gradePass, gunGroup, vms },
+  harborProps: () => harborProps,
+  yardProps: () => yardProps,
 };
 </script>
 </body>

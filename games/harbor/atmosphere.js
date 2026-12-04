@@ -384,10 +384,13 @@ export function createAtmosphere({ THREE, scene, camera, renderer, sunDir, flare
     const cx = -20 + Math.random() * 26;
     const cz = -46 + Math.random() * 20;
     const cy = 9 + Math.random() * 8;
-    centers.push(cx, cy, cz);
     const w = 0.75 + Math.random() * 1.5;
     const len = 24 + Math.random() * 16;
     for (let k = 0; k < 4; k++) {
+      // aCenter is a per-VERTEX attribute (4 verts per quad). Pushing it once
+      // per shaft left the buffer 4x too small: WebGL rejected the draw with
+      // "vertex buffer not big enough" and the shafts silently vanished.
+      centers.push(cx, cy, cz);
       corners.push(k === 0 || k === 3 ? -1 : 1, k < 2 ? -1 : 1);
       sizes.push(w, len);
       seeds.push(i / SHAFT_COUNT);

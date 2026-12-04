@@ -18,6 +18,8 @@
  *   Gantry crane straddles the quay rails at z = -13 / -5.
  */
 
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+
 const HALF_PI = Math.PI / 2;
 
 export function createHarborProps({ THREE, scene, materials = {} } = {}) {
@@ -421,6 +423,7 @@ export function createHarborProps({ THREE, scene, materials = {} } = {}) {
   // --- trolley + operator cab + hoist
   const trolley = new THREE.Group();
   trolley.position.set(0, 0, -25);
+  trolley.userData.dynamic = true; // rides the crane; never merged
   crane.add(trolley);
 
   const trolleyBody = new THREE.Group();
@@ -676,6 +679,7 @@ export function createHarborProps({ THREE, scene, materials = {} } = {}) {
   addCyl(0.09, 0.12, 4.2, 8, M.steelLight, -0.4, deckY + 13.4, 0, { parent: acc });
   const radar = new THREE.Group();
   radar.position.set(-0.4, deckY + 15.2, 0);
+  radar.userData.dynamic = true; // rotates in update()
   acc.add(radar);
   addBox(3.4, 0.14, 0.3, M.steelLight, 0, 0, 0, { parent: radar });
   addBox(0.5, 0.24, 0.24, M.steelDark, 0, -0.2, 0, { parent: radar });
@@ -1026,6 +1030,69 @@ export function createHarborProps({ THREE, scene, materials = {} } = {}) {
     radar.rotation.y = time * 1.15;
     M.windowLit.emissiveIntensity = baseWindows * (0.94 + 0.06 * Math.sin(time * 1.7));
   }
+
+
+  // ---------------------------------------------------------------------------
+  // Static batching: merge every non-animated mesh of a top-level group into
+  // one geometry per (material, attribute layout, shadow flags) bucket. The
+  // groups are static scenery, so this trades per-object culling for far fewer
+  // draw calls (the structure set is ~500 meshes otherwise).
+  // ---------------------------------------------------------------------------
+  function mergeStaticGroup(group) {
+    group.updateWorldMatrix(true, true);
+    const inv = new THREE.Matrix4().copy(group.matrixWorld).invert();
+    const buckets = new Map();
+    const victims = [];
+
+    group.traverse((o) => {
+      if (!o.isMesh || o.isInstancedMesh || o.isSkinnedMesh) return;
+      if (o.userData.noMerge) return;
+      if (o.geometry && o.geometry.isInstancedBufferGeometry) return;
+      if (o.geometry && o.geometry.morphAttributes &&
+          Object.keys(o.geometry.morphAttributes).length) return;
+      // never touch anything under an animated transform
+      let p = o;
+      while (p && p !== group) {
+        if (p.userData.dynamic) return;
+        p = p.parent;
+      }
+      const g = o.geometry;
+      if (!g || !g.attributes.position || !o.material) return;
+      if (Array.isArray(o.material)) return;
+      const attrs = Object.keys(g.attributes).sort().join(',');
+      const key = [
+        o.material.uuid, attrs, g.index ? 'i' : 'n',
+        o.castShadow ? 1 : 0, o.receiveShadow ? 1 : 0, o.renderOrder || 0,
+      ].join('|');
+      if (!buckets.has(key)) buckets.set(key, { mat: o.material, cast: o.castShadow, receive: o.receiveShadow, order: o.renderOrder || 0, geos: [] });
+      const clone = g.clone();
+      const m = new THREE.Matrix4().multiplyMatrices(inv, o.matrixWorld);
+      clone.applyMatrix4(m);
+      buckets.get(key).geos.push(clone);
+      victims.push(o);
+    });
+
+    for (const [key, b] of buckets) {
+      if (b.geos.length < 2) { b.geos.forEach((g) => g.dispose()); continue; }
+      const merged = mergeGeometries(b.geos, false);
+      b.geos.forEach((g) => g.dispose());
+      if (!merged) continue;
+      merged.computeBoundingSphere();
+      const mesh = new THREE.Mesh(merged, b.mat);
+      mesh.name = 'merged-' + key.split('|')[0].slice(0, 6);
+      mesh.castShadow = b.cast;
+      mesh.receiveShadow = b.receive;
+      mesh.renderOrder = b.order;
+      mesh.matrixAutoUpdate = false;
+      group.add(mesh);
+    }
+
+    for (const o of victims) {
+      if (o.parent) o.parent.remove(o);
+    }
+  }
+
+  for (const g of [crane, ship, quay]) mergeStaticGroup(g);
 
   update(0);
 
