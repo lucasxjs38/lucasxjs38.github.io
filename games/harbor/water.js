@@ -284,6 +284,13 @@ const FRAG = /* glsl */`
     float blotch = vnoise(q * 0.55 + vec2(0.0, uTime * 0.015));
     float filmN = vnoise(q * 2.90 - vec2(uTime * 0.02, 0.0));
     float grain = vnoise(q * 13.0 + vec2(uTime * 0.42, uTime * 0.27));
+    // near-field aggregate: 2-8 cm stone bumps that make the film read as
+    // rough asphalt rather than a polished slab. Fades out past ~14 m so it
+    // never aliases into sparkle noise at the far end of the yard.
+    float nearAgg = 1.0 - smoothstep(6.0, 16.0, camDist);
+    float agg1 = vnoise(q * 27.0 + 3.3);
+    float agg2 = vnoise(q * 61.0 + vec2(0.0, 8.1));
+    float agg = (agg1 * 0.62 + agg2 * 0.38);
 
     // fine slopes: high-frequency noise only, so the breakup shimmers
     // like gravel under a film of water instead of rolling in sine waves
@@ -295,6 +302,12 @@ const FRAG = /* glsl */`
       vnoise(q * 15.0 + vec2(uTime * 0.11, 3.1)) - 0.5,
       vnoise(q * 15.0 + vec2(7.7, 53.1)) - 0.5
     ) * 0.0009;
+    // isotropic stone slopes (agg2 is the finest octave -> 1-3 cm at eye
+    // height); this is what breaks the sun's reflection into grit.
+    micro += vec2(
+      vnoise(q * 61.0 + vec2(19.1, 3.7)) - 0.5,
+      vnoise(q * 61.0 + vec2(4.3, 44.9)) - 0.5
+    ) * 0.0011 * nearAgg;
     micro *= 0.30 + 0.70 * sheen;
 
     // wind ripples
@@ -343,8 +356,12 @@ const FRAG = /* glsl */`
     slope *= uSlopeGain;
 
     /* --- roughness: dry = matte, wet = glossy, far = blurrier ------ */
-    float rough = mix(0.92, 0.14, wet);
+    float rough = mix(0.92, 0.19, wet);
     rough = mix(rough, 1.0, 0.28 * (1.0 - blotch));
+    // aggregate roughness jitter: some stones stay proud of the film (matte)
+    // while the hollows hold water (glossy). Without this the whole plane
+    // takes the same blur radius and reads like a mirror.
+    rough += (agg - 0.5) * 0.24 * nearAgg;
     rough += clamp(camDist, 0.0, 60.0) * 0.0110;
     rough += uRain * 0.035;
     rough = clamp(rough, 0.0, 1.0);
@@ -383,7 +400,7 @@ const FRAG = /* glsl */`
 
     // Blur by sampling the reflection RT's mip chain: a wide gaussian-ish
     // footprint per tap, so no discrete ghost offsets / zig-zag edges.
-    float lodBias = clamp(0.85 + rough * 3.70 + camDist * 0.006, 0.0, 4.8);
+    float lodBias = clamp(0.92 + rough * 4.15 + camDist * 0.006, 0.0, 4.8);
     vec3 refl = texture2D(tDiffuse, base, lodBias).rgb * 0.32;
     refl += texture2D(tDiffuse, base + sdir * R, lodBias).rgb * 0.185;
     refl += texture2D(tDiffuse, base - sdir * R, lodBias).rgb * 0.185;
@@ -430,6 +447,8 @@ const FRAG = /* glsl */`
     /* --- alpha, hard-capped so it never becomes a mirror ---------- */
     float alpha = wet * graze * 0.34;
     alpha *= 0.55 + 0.45 * wet;
+    // dry stones poke through the film -> the wet sheet gets pinholes
+    alpha *= mix(1.0, 0.72 + 0.52 * smoothstep(0.30, 0.72, agg), nearAgg);
     alpha += ringA * (0.35 + 0.65 * wet) * 0.26;
     alpha = max(alpha, 0.025 * graze * sheen);
     alpha = clamp(alpha, 0.0, 0.36);
@@ -588,7 +607,9 @@ const PUDDLE_FRAG = /* glsl */`
     slope += vec2(-ringDir.y, ringDir.x) * 0.006 * ringFade;
 
     /* --- roughness / blur ---------------------------------------- */
-    float rough = 0.05 + camDist * 0.0035 + uRain * 0.02;
+    float filmDirt = vnoise(q * 1.7 + 4.0);
+    float rough = 0.11 + camDist * 0.0035 + uRain * 0.02;
+    rough += (vnoise(q * 33.0 + 9.2) - 0.5) * 0.11;
     rough = clamp(rough + (1.0 - edge) * 0.25, 0.0, 1.0);
 
     vec2 uv = vUv4.xy / max(vUv4.w, 1e-4);
@@ -622,8 +643,8 @@ const PUDDLE_FRAG = /* glsl */`
     float glint = smoothstep(0.55, 0.88, grain) * smoothstep(0.12, 0.5, reflLum);
     refl *= 1.0 + glint * 0.45;
 
-    vec3 tinted = mix(refl, refl * vec3(1.00, 0.985, 0.95), 0.55) * 0.93;
-    tinted += uTint * 0.05;
+    vec3 tinted = mix(refl, refl * vec3(0.97, 0.975, 0.95), 0.55) * 0.80;
+    tinted += uTint * 0.045;
 
     // thin film cools toward the horizon
     float filmEdge = smoothstep(0.55, 1.0, fres) * smoothstep(6.0, 44.0, camDist);
@@ -636,7 +657,9 @@ const PUDDLE_FRAG = /* glsl */`
     tinted += uTint * ringA * 0.22;
     tinted += vec3(0.90, 0.82, 0.66) * ringSharp * 0.12 * ringFade;
 
-    float alpha = edge * (0.27 + 0.28 * fres);
+    // patchy coverage: silt / thin film breaks the disc into uneven pools
+    float cover = mix(0.55, 1.0, smoothstep(0.30, 0.76, filmDirt));
+    float alpha = edge * cover * (0.24 + 0.25 * fres);
     alpha += edge * ringA * 0.16;
     alpha = clamp(alpha, 0.0, 0.36);
 

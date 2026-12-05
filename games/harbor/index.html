@@ -739,8 +739,8 @@ const MOBILE = IS_TOUCH;
 document.body.classList.toggle('mobile', MOBILE);
 
 const PERF = MOBILE
-  ? { rain: 300, reflection: 768, bloomStrength: 0.26, bloomRadius: 0.46, dust: 240 }
-  : { rain: 650, reflection: 1536, bloomStrength: 0.36, bloomRadius: 0.52, dust: 520 };
+  ? { rain: 400, reflection: 768, bloomStrength: 0.26, bloomRadius: 0.46, dust: 240 }
+  : { rain: 800, reflection: 1536, bloomStrength: 0.36, bloomRadius: 0.52, dust: 520 };
 
 /* ---------- 画质档：先定档，再据此决定 DPR / MSAA / 颗粒 ----------
    high   : 桌面最多 2x DPR + 4x MSAA；手机 2x DPR + 2x MSAA（动态降档兜底）
@@ -1226,6 +1226,258 @@ function asphaltDraw(seedOffset = 1) {
   };
 }
 
+/* -----------------------------------------------------------------
+   地面细节层（3 张程序化贴图，全部可平铺 / 无外部资源）
+   1) 骨料法线：2-8cm 石子 + 细砂，平铺 1.2m，让 1-2m 处仍读得出粗糙
+   2) 大尺度贴花：裂缝网 / 轮胎痕 / 油污，只铺一次，避免重复感
+   3) 霜雪：只在场地边缘与轮胎辙里堆积，白中带脏，粗糙度高
+   ----------------------------------------------------------------- */
+function makeGroundDetailNormal(size = 512, seed = 0x6b21) {
+  const L = 64;
+  const rnd = mulberry32(seed);
+  const lattice = new Float32Array(L * L);
+  for (let i = 0; i < L * L; i++) lattice[i] = rnd();
+  const at = (x, y) => lattice[(((y % L) + L) % L) * L + (((x % L) + L) % L)];
+  const smooth = (t) => t * t * (3 - 2 * t);
+  const noise = (x, y) => {
+    const xi = Math.floor(x), yi = Math.floor(y);
+    const xf = smooth(x - xi), yf = smooth(y - yi);
+    const a = at(xi, yi), b = at(xi + 1, yi), c = at(xi, yi + 1), d = at(xi + 1, yi + 1);
+    return (a + (b - a) * xf) * (1 - yf) + (c + (d - c) * xf) * yf;
+  };
+
+  const h = new Float32Array(size * size);
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      let v = 0, amp = 0.55, f = 8;
+      for (let o = 0; o < 4; o++) {
+        v += noise(x * f / size, y * f / size) * amp;
+        amp *= 0.52; f *= 2.05;
+      }
+      h[y * size + x] = v * 0.55;
+    }
+  }
+
+  // aggregate stones: rounded bumps, wrapped at the tile border
+  for (let k = 0; k < 1250; k++) {
+    const cx = rnd() * size, cy = rnd() * size;
+    const r = 1.1 + rnd() * 3.4;
+    const amp = (rnd() - 0.32) * 0.85;
+    const rad = Math.ceil(r * 1.7);
+    for (let dy = -rad; dy <= rad; dy++) {
+      for (let dx = -rad; dx <= rad; dx++) {
+        const d2 = (dx * dx + dy * dy) / (r * r);
+        if (d2 > 2.6) continue;
+        const x = (Math.round(cx) + dx + size) % size;
+        const y = (Math.round(cy) + dy + size) % size;
+        h[y * size + x] += amp * Math.exp(-d2 * 1.6);
+      }
+    }
+  }
+
+  const c = document.createElement('canvas');
+  c.width = c.height = size;
+  const g = c.getContext('2d');
+  const img = g.createImageData(size, size);
+  const strength = 3.4;
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const xl = (x - 1 + size) % size, xr = (x + 1) % size;
+      const yu = (y - 1 + size) % size, yd = (y + 1) % size;
+      const dx = (h[y * size + xr] - h[y * size + xl]) * strength;
+      const dy = (h[yd * size + x] - h[yu * size + x]) * strength;
+      const len = Math.hypot(dx, dy, 1);
+      const i = (y * size + x) * 4;
+      img.data[i] = Math.round((-dx / len * 0.5 + 0.5) * 255);
+      img.data[i + 1] = Math.round((-dy / len * 0.5 + 0.5) * 255);
+      img.data[i + 2] = Math.round((1 / len * 0.5 + 0.5) * 255);
+      img.data[i + 3] = 255;
+    }
+  }
+  g.putImageData(img, 0, 0);
+  const t = new THREE.CanvasTexture(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.anisotropy = 8;
+  return t;
+}
+
+/* 大尺度地面贴花：裂缝 / 轮胎辙 / 油污。透明贴图，铺满整块场地一次。 */
+function makeGroundDecalTexture(size = 2048, seed = 0x77e1) {
+  const c = document.createElement('canvas');
+  c.width = c.height = size;
+  const g = c.getContext('2d');
+  const rnd = mulberry32(seed);
+
+  // --- 轮胎辙：成对的深色磨光带，沿 z 方向轻微摆动 ---
+  for (let lane = 0; lane < 5; lane++) {
+    const cx = size * (0.10 + rnd() * 0.80);
+    const wob = 10 + rnd() * 34;
+    const ph = rnd() * Math.PI * 2;
+    const w = size * (0.006 + rnd() * 0.004);
+    for (const side of [-1, 1]) {
+      const ox = side * (w * 0.85 + 3);
+      g.beginPath();
+      for (let y = -8; y <= size + 8; y += 10) {
+        const x = cx + ox + Math.sin(y / size * Math.PI * 2 + ph) * wob;
+        if (y < 0) g.moveTo(x, y); else g.lineTo(x, y);
+      }
+      g.lineCap = 'round';
+      g.strokeStyle = 'rgba(16,17,19,0.38)';
+      g.lineWidth = w * 2.0;
+      g.stroke();
+      g.strokeStyle = 'rgba(8,9,11,0.42)';
+      g.lineWidth = w * 0.95;
+      g.stroke();
+      // 胎面细纹
+      g.strokeStyle = 'rgba(10,11,13,0.22)';
+      g.lineWidth = 1.4;
+      for (let y = 0; y < size; y += 9 + (rnd() * 5 | 0)) {
+        const x = cx + ox + Math.sin(y / size * Math.PI * 2 + ph) * wob;
+        g.beginPath(); g.moveTo(x - w * 1.1, y); g.lineTo(x + w * 1.1, y - 3); g.stroke();
+      }
+    }
+  }
+
+  // --- 裂缝：长折线 + 分叉，深色主体 + 浅色崩边 ---
+  for (let k = 0; k < 22; k++) {
+    let x = rnd() * size, y = rnd() * size;
+    let a = rnd() * Math.PI * 2;
+    const pts = [[x, y]];
+    const steps = 5 + (rnd() * 12 | 0);
+    for (let s = 0; s < steps; s++) {
+      a += (rnd() - 0.5) * 1.15;
+      x += Math.cos(a) * (14 + rnd() * 46);
+      y += Math.sin(a) * (14 + rnd() * 46);
+      pts.push([x, y]);
+    }
+    g.lineJoin = 'round';
+    g.strokeStyle = 'rgba(214,216,218,0.10)';
+    g.lineWidth = 4.5;
+    g.beginPath(); pts.forEach((p, i) => i ? g.lineTo(p[0] + 1.6, p[1] + 1.6) : g.moveTo(p[0] + 1.6, p[1] + 1.6)); g.stroke();
+    g.strokeStyle = 'rgba(12,13,15,0.52)';
+    g.lineWidth = 1.2 + rnd() * 1.6;
+    g.beginPath(); pts.forEach((p, i) => i ? g.lineTo(p[0], p[1]) : g.moveTo(p[0], p[1])); g.stroke();
+    if (rnd() > 0.35) {
+      const b = pts[(rnd() * (pts.length - 2) | 0) + 1];
+      const ba = a + (rnd() > 0.5 ? 1 : -1) * (0.5 + rnd() * 0.8);
+      g.strokeStyle = 'rgba(14,15,17,0.42)';
+      g.lineWidth = 1 + rnd();
+      g.beginPath(); g.moveTo(b[0], b[1]); g.lineTo(b[0] + Math.cos(ba) * (20 + rnd() * 50), b[1] + Math.sin(ba) * (20 + rnd() * 50)); g.stroke();
+    }
+  }
+
+  // --- 沥青修补块：颜色略深、边缘利落 ---
+  for (let k = 0; k < 9; k++) {
+    const w = 20 + rnd() * 80, h = 14 + rnd() * 60;
+    const x = rnd() * size, y = rnd() * size;
+    g.fillStyle = `rgba(30,32,35,${0.10 + rnd() * 0.12})`;
+    g.fillRect(x, y, w, h);
+    g.strokeStyle = 'rgba(10,11,12,0.35)';
+    g.lineWidth = 2;
+    g.strokeRect(x, y, w, h);
+  }
+
+  // --- 油污 / 积垢 ---
+  for (let k = 0; k < 26; k++) {
+    const x = rnd() * size, y = rnd() * size, r = 8 + rnd() * 46;
+    const grd = g.createRadialGradient(x, y, 0, x, y, r);
+    grd.addColorStop(0, `rgba(8,9,11,${0.10 + rnd() * 0.16})`);
+    grd.addColorStop(1, 'rgba(8,9,11,0)');
+    g.fillStyle = grd;
+    g.beginPath(); g.arc(x, y, r, 0, Math.PI * 2); g.fill();
+  }
+
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.wrapS = t.wrapT = THREE.ClampToEdgeWrapping;
+  t.anisotropy = 8;
+  return t;
+}
+
+/* 霜 / 雪泥：边缘堆积 + 轮胎辙里的碎雪。alpha 贴图，只铺一次。 */
+function makeFrostTexture(size = 1024, seed = 0xa17e) {
+  const c = document.createElement('canvas');
+  c.width = c.height = size;
+  const g = c.getContext('2d');
+  const rnd = mulberry32(seed);
+
+  const blob = (x, y, r, a, tint = [226, 232, 238]) => {
+    const grd = g.createRadialGradient(x, y, 0, x, y, r);
+    grd.addColorStop(0, `rgba(${tint[0]},${tint[1]},${tint[2]},${a})`);
+    grd.addColorStop(0.55, `rgba(${tint[0]},${tint[1]},${tint[2]},${a * 0.62})`);
+    grd.addColorStop(1, `rgba(${tint[0]},${tint[1]},${tint[2]},0)`);
+    g.fillStyle = grd;
+    g.beginPath(); g.arc(x, y, r, 0, Math.PI * 2); g.fill();
+  };
+
+  // 边缘霜带：贴着外墙根，越靠里越稀
+  for (let k = 0; k < 760; k++) {
+    const side = (rnd() * 4) | 0;
+    const along = rnd() * size;
+    const depth = Math.pow(rnd(), 2.1) * size * 0.26;
+    let x, y;
+    if (side === 0) { x = depth; y = along; }
+    else if (side === 1) { x = size - depth; y = along; }
+    else if (side === 2) { x = along; y = depth; }
+    else { x = along; y = size - depth; }
+    const r = 5 + rnd() * 26;
+    const a = 0.10 + rnd() * 0.36;
+    blob(x, y, r, a, rnd() > 0.72 ? [188, 194, 200] : [226, 232, 238]);
+  }
+
+  // 轮胎辙里的压实雪：两条长带，断续的亮斑
+  for (let lane = 0; lane < 4; lane++) {
+    const cx = size * (0.14 + rnd() * 0.72);
+    const wob = 12 + rnd() * 26;
+    const ph = rnd() * 6.28;
+    const ox = 14 + rnd() * 12;
+    for (const side of [-1, 1]) {
+      for (let y = 0; y < size; y += 7) {
+        if (rnd() > 0.30) continue;
+        const x = cx + side * ox + Math.sin(y / size * 6.28 + ph) * wob;
+        const r = 2.5 + rnd() * 7;
+        blob(x, y, r, 0.30 + rnd() * 0.34);
+      }
+    }
+  }
+
+  // 零散雪泥块（带脏灰调，避免纯白像贴纸）
+  for (let k = 0; k < 260; k++) {
+    const edgeBias = rnd() > 0.5;
+    let x = rnd() * size, y = rnd() * size;
+    if (edgeBias) {
+      if (rnd() > 0.5) x = rnd() > 0.5 ? rnd() * size * 0.16 : size - rnd() * size * 0.16;
+      else y = rnd() > 0.5 ? rnd() * size * 0.16 : size - rnd() * size * 0.16;
+    }
+    blob(x, y, 3 + rnd() * 16, 0.06 + rnd() * 0.22, [198, 204, 210]);
+  }
+
+  // 颗粒化：把柔滑的霜斑打碎成融雪颗粒，避免看起来像刷了一层白漆
+  g.globalCompositeOperation = 'destination-out';
+  for (let k = 0; k < 9000; k++) {
+    const x = rnd() * size, y = rnd() * size;
+    g.fillStyle = `rgba(0,0,0,${0.18 + rnd() * 0.42})`;
+    const s = 1 + rnd() * 2.4;
+    g.fillRect(x, y, s, s);
+  }
+  g.globalCompositeOperation = 'source-over';
+
+  // 冰晶亮点
+  for (let k = 0; k < 5200; k++) {
+    const x = rnd() * size, y = rnd() * size;
+    const edge = Math.min(x, y, size - x, size - y) / size;
+    if (edge > 0.34 && rnd() > 0.12) continue;
+    g.fillStyle = `rgba(244,248,252,${0.18 + rnd() * 0.5})`;
+    g.fillRect(x, y, 1 + rnd() * 1.6, 1 + rnd() * 1.6);
+  }
+
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.wrapS = t.wrapT = THREE.ClampToEdgeWrapping;
+  t.anisotropy = 8;
+  return t;
+}
+
 /* 程序化法线：分形值噪声 -> 高度场 -> 法线贴图（线性空间） */
 function noiseNormalMap(size = 512, freq = 7, strength = 2.0, seed = 1) {
   const c = document.createElement('canvas');
@@ -1639,7 +1891,7 @@ const crateSkins = [
 ];
 
 const MAT = {
-  floor:  new THREE.MeshStandardMaterial({ map: floorTex, roughnessMap: floorRough, color: 0x737b83, roughness: 0.60, metalness: 0.20, envMapIntensity: 0.60 }),
+  floor:  new THREE.MeshStandardMaterial({ map: floorTex, roughnessMap: floorRough, color: 0x62696f, roughness: 0.68, metalness: 0.06, envMapIntensity: 0.32 }),
   grid:   new THREE.MeshStandardMaterial({ color: 0x2a1a4d, roughness: 1 }),
   wall:   new THREE.MeshStandardMaterial({ map: wallTex, normalMap: wallNormal, normalScale: new THREE.Vector2(0.5, 0.5), color: 0xd9dde2, roughness: 0.9, metalness: 0.05, envMapIntensity: 0.3 }),
   crateA: containerMaterial(crateSkins[0], { metalness: 0.3, env: 0.5, normalScale: 0.8 }),
@@ -1655,11 +1907,50 @@ const MAT = {
 
 Object.values(MAT).forEach((m) => { if (m.isMeshStandardMaterial) m.envMapIntensity = m.envMapIntensity ?? 0.3; });
 
+/* 骨料细节法线：1.2m 一块，512px 上 1250 颗石子，近处读得出沥青颗粒 */
+const groundDetailNormal = makeGroundDetailNormal(512, 0x6b21);
+groundDetailNormal.repeat.set(44, 44);
+MAT.floor.normalMap = groundDetailNormal;
+MAT.floor.normalScale = new THREE.Vector2(0.24, 0.24);
+
 /* 地面 */
 const floor = new THREE.Mesh(new THREE.PlaneGeometry(CFG.arena * 2 + 8, CFG.arena * 2 + 8), MAT.floor);
 floor.rotation.x = -Math.PI / 2;
 floor.receiveShadow = true;
 scene.add(floor);
+
+/* 大尺度贴花：裂缝 / 轮胎辙 / 油污，只铺一次，破除沥青贴图的 1.2m 重复 */
+const groundDecalTex = makeGroundDecalTexture(2048, 0x77e1);
+const groundDecal = new THREE.Mesh(
+  new THREE.PlaneGeometry(CFG.arena * 2 + 8, CFG.arena * 2 + 8),
+  new THREE.MeshStandardMaterial({
+    map: groundDecalTex, transparent: true, opacity: 1.0,
+    roughness: 0.78, metalness: 0.04, envMapIntensity: 0.35,
+    depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2,
+  })
+);
+groundDecal.rotation.x = -Math.PI / 2;
+groundDecal.position.y = 0.0028;
+groundDecal.receiveShadow = true;
+groundDecal.renderOrder = 0;
+scene.add(groundDecal);
+
+/* 霜 / 雪泥：贴外墙根与车轮辙，白色高粗糙度，压在湿反射层下面 */
+const frostTex = makeFrostTexture(1024, 0xa17e);
+const frostLayer = new THREE.Mesh(
+  new THREE.PlaneGeometry(CFG.arena * 2 + 8, CFG.arena * 2 + 8),
+  new THREE.MeshStandardMaterial({
+    map: frostTex, transparent: true, opacity: 1.0,
+    color: 0xdde5ea, roughness: 0.94, metalness: 0.0,
+    envMapIntensity: 0.25, depthWrite: false,
+    polygonOffset: true, polygonOffsetFactor: -3,
+  })
+);
+frostLayer.rotation.x = -Math.PI / 2;
+frostLayer.position.y = 0.0042;
+frostLayer.receiveShadow = true;
+frostLayer.renderOrder = 0;
+scene.add(frostLayer);
 
 const grid = new THREE.GridHelper(CFG.arena * 2, 22, 0x2a3644, 0x1a2330);
 grid.position.y = 0.012;
@@ -1689,8 +1980,12 @@ lightPool(15, -15, 7);
 lightPool(-15, 15, 7);
 lightPool(15, 15, 7);
 
-/* 雨 */
-const RAIN_COUNT = PERF.rain;
+/* 雨夹雪：雨线（较快、有倾角）+ 雪片（慢速、随风漂移）。
+   总粒子数桌面 800 / 手机 400，性能预算不变。 */
+const SLEET_TOTAL = PERF.rain;
+const RAIN_COUNT = Math.round(SLEET_TOTAL * 0.55);
+const SNOW_COUNT = SLEET_TOTAL - RAIN_COUNT;
+const WIND = { x: 0.95, z: 0.26 };
 const rainGeo = new THREE.BufferGeometry();
 const rainPos = new Float32Array(RAIN_COUNT * 6);
 const rainSpeed = new Float32Array(RAIN_COUNT);
@@ -1698,16 +1993,191 @@ for (let i = 0; i < RAIN_COUNT; i++) {
   const x = (Math.random() - 0.5) * 56;
   const y = Math.random() * 26;
   const z = (Math.random() - 0.5) * 56;
+  const len = 0.34 + Math.random() * 0.30;
   rainPos[i * 6 + 0] = x; rainPos[i * 6 + 1] = y; rainPos[i * 6 + 2] = z;
-  rainPos[i * 6 + 3] = x; rainPos[i * 6 + 4] = y - 0.42; rainPos[i * 6 + 5] = z;
+  // 顺着风向倾斜，避免所有雨线笔直垂直
+  rainPos[i * 6 + 3] = x + WIND.x * len * 0.19;
+  rainPos[i * 6 + 4] = y - len;
+  rainPos[i * 6 + 5] = z + WIND.z * len * 0.19;
   rainSpeed[i] = 16 + Math.random() * 10;
 }
 rainGeo.setAttribute('position', new THREE.BufferAttribute(rainPos, 3));
 const rain = new THREE.LineSegments(rainGeo, new THREE.LineBasicMaterial({
-  color: 0xcbbb9f, transparent: true, opacity: 0.15, depthWrite: false,
+  color: 0xcfd2cf, transparent: true, opacity: 0.19, depthWrite: false,
 }));
 rain.frustumCulled = false;
 scene.add(rain);
+
+/* 雪片：软圆点 + 每片独立尺寸/相位；JS 只负责下落与风漂，摆动在 shader 里 */
+const snowGeo = new THREE.BufferGeometry();
+const snowPos = new Float32Array(SNOW_COUNT * 3);
+const snowSize = new Float32Array(SNOW_COUNT);
+const snowPhase = new Float32Array(SNOW_COUNT);
+const snowSpeed = new Float32Array(SNOW_COUNT);
+for (let i = 0; i < SNOW_COUNT; i++) {
+  snowPos[i * 3 + 0] = (Math.random() - 0.5) * 46;
+  snowPos[i * 3 + 1] = Math.random() * 24;
+  snowPos[i * 3 + 2] = (Math.random() - 0.5) * 46;
+  snowSize[i] = 0.034 + Math.random() * 0.055;
+  snowPhase[i] = Math.random() * Math.PI * 2;
+  snowSpeed[i] = 0.85 + Math.random() * 1.45;
+}
+snowGeo.setAttribute('position', new THREE.BufferAttribute(snowPos, 3));
+snowGeo.setAttribute('aSize', new THREE.BufferAttribute(snowSize, 1));
+snowGeo.setAttribute('aPhase', new THREE.BufferAttribute(snowPhase, 1));
+const snowMat = new THREE.ShaderMaterial({
+  uniforms: {
+    uTime: { value: 0 },
+    uColor: { value: new THREE.Color(0xe8eef4) },
+    uOpacity: { value: 1.0 },
+  },
+  vertexShader: /* glsl */`
+    attribute float aSize;
+    attribute float aPhase;
+    uniform float uTime;
+    varying float vFade;
+    void main() {
+      vec3 p = position;
+      p.x += sin(uTime * 0.72 + aPhase) * 0.24 + sin(uTime * 1.9 + aPhase * 2.1) * 0.05;
+      p.z += cos(uTime * 0.55 + aPhase * 1.7) * 0.19;
+      p.y += sin(uTime * 1.3 + aPhase * 3.1) * 0.045;
+      vec4 mv = modelViewMatrix * vec4(p, 1.0);
+      float d = max(-mv.z, 0.8);
+      gl_PointSize = clamp(aSize * 1000.0 / d, 1.0, 10.0);
+      gl_Position = projectionMatrix * mv;
+      vFade = smoothstep(1.6, 4.2, d) * smoothstep(40.0, 22.0, d);
+    }
+  `,
+  fragmentShader: /* glsl */`
+    uniform vec3 uColor;
+    uniform float uOpacity;
+    varying float vFade;
+    void main() {
+      vec2 p = gl_PointCoord - 0.5;
+      float d = length(p) * 2.0;
+      float a = smoothstep(1.0, 0.18, d);
+      a *= a;
+      gl_FragColor = vec4(uColor, a * uOpacity * vFade);
+    }
+  `,
+  transparent: true,
+  depthWrite: false,
+});
+const snow = new THREE.Points(snowGeo, snowMat);
+snow.frustumCulled = false;
+scene.add(snow);
+
+/* 贴地薄雾：灯柱附近几片低透明度的横向雾席 + 暖色雾团。
+   不追求体积感，只要在泛光下有一层"空气是湿的"的薄纱。 */
+function makeMistTexture(size = 128) {
+  const c = document.createElement('canvas');
+  c.width = c.height = size;
+  const g = c.getContext('2d');
+  const grd = g.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
+  grd.addColorStop(0, 'rgba(255,255,255,0.72)');
+  grd.addColorStop(0.45, 'rgba(255,255,255,0.30)');
+  grd.addColorStop(0.78, 'rgba(255,255,255,0.09)');
+  grd.addColorStop(1, 'rgba(255,255,255,0)');
+  g.fillStyle = grd;
+  g.fillRect(0, 0, size, size);
+  // 轻微不均匀，避免完美的圆
+  const rnd = mulberry32(0x3c19);
+  for (let i = 0; i < 18; i++) {
+    const x = rnd() * size, y = rnd() * size, r = 8 + rnd() * 30;
+    const b = g.createRadialGradient(x, y, 0, x, y, r);
+    b.addColorStop(0, `rgba(255,255,255,${0.04 + rnd() * 0.08})`);
+    b.addColorStop(1, 'rgba(255,255,255,0)');
+    g.fillStyle = b; g.fillRect(x - r, y - r, r * 2, r * 2);
+  }
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+const mistTex = makeMistTexture(128);
+const mistGroup = new THREE.Group();
+const mistNodes = [];
+function addMistSheet(x, z, w, h, y, opacity, rot = 0) {
+  const m = new THREE.Mesh(
+    new THREE.PlaneGeometry(w, h),
+    new THREE.MeshBasicMaterial({
+      map: mistTex, transparent: true, opacity,
+      color: 0xb9c3c9, depthWrite: false, side: THREE.DoubleSide,
+    })
+  );
+  m.rotation.x = -Math.PI / 2;
+  m.rotation.z = rot;
+  m.position.set(x, y, z);
+  m.renderOrder = 2;
+  mistGroup.add(m);
+  mistNodes.push({ mesh: m, baseX: x, baseZ: z, phase: Math.random() * 6.28, drift: 0.55 + Math.random() * 0.5, baseOpacity: opacity });
+}
+function addMistPuff(x, z, y, w, h, opacity) {
+  const s = new THREE.Sprite(new THREE.SpriteMaterial({
+    map: mistTex, transparent: true, opacity,
+    color: 0xd3c9b6, depthWrite: false,
+  }));
+  s.scale.set(w, h, 1);
+  s.position.set(x, y, z);
+  s.renderOrder = 2;
+  mistGroup.add(s);
+  mistNodes.push({ mesh: s, baseX: x, baseZ: z, phase: Math.random() * 6.28, drift: 0.35 + Math.random() * 0.4, sprite: true, baseOpacity: opacity });
+}
+// 薄雾底噪：一张 54m 见方的雾席，让远处地面始终有一点"湿空气"
+function makeHazeTexture(size = 256) {
+  const c = document.createElement('canvas');
+  c.width = c.height = size;
+  const g = c.getContext('2d');
+  const rnd = mulberry32(0x5e11);
+  const L = 32;
+  const lat = new Float32Array(L * L);
+  for (let i = 0; i < L * L; i++) lat[i] = rnd();
+  const at = (x, y) => lat[(((y % L) + L) % L) * L + (((x % L) + L) % L)];
+  const sm = (t) => t * t * (3 - 2 * t);
+  const n2 = (x, y) => {
+    const xi = Math.floor(x), yi = Math.floor(y);
+    const xf = sm(x - xi), yf = sm(y - yi);
+    const a = at(xi, yi), b = at(xi + 1, yi), cc = at(xi, yi + 1), d = at(xi + 1, yi + 1);
+    return (a + (b - a) * xf) * (1 - yf) + (cc + (d - cc) * xf) * yf;
+  };
+  const img = g.createImageData(size, size);
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      let v = 0, amp = 0.6, f = 2.2;
+      for (let o = 0; o < 4; o++) { v += n2(x * f / size * 4, y * f / size * 4) * amp; amp *= 0.5; f *= 2.1; }
+      const a = Math.max(0, Math.min(1, (v - 0.42) * 1.9));
+      const i = (y * size + x) * 4;
+      img.data[i] = img.data[i + 1] = img.data[i + 2] = 255;
+      img.data[i + 3] = Math.round(a * 150);
+    }
+  }
+  g.putImageData(img, 0, 0);
+  const t = new THREE.CanvasTexture(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+const hazeTex = makeHazeTexture(256);
+const hazeSheet = new THREE.Mesh(
+  new THREE.PlaneGeometry(54, 54),
+  new THREE.MeshBasicMaterial({
+    map: hazeTex, transparent: true, opacity: 0.075,
+    color: 0xc4ccd1, depthWrite: false, side: THREE.DoubleSide,
+  })
+);
+hazeSheet.rotation.x = -Math.PI / 2;
+hazeSheet.position.y = 1.05;
+hazeSheet.renderOrder = 2;
+scene.add(hazeSheet);
+
+// 四角灯柱：两团高低不同的暖雾（billboard），贴着灯柱读作湿空气
+[[-15, -15], [15, -15], [-15, 15], [15, 15]].forEach(([x, z], i) => {
+  addMistPuff(x, z, 1.55, 10.5, 4.0, 0.085);
+  addMistPuff(x * 0.94, z * 0.94, 3.4, 13.0, 6.0, 0.045);
+});
+// 场地中腰：两团很淡的雾，让纵深里有层次
+addMistPuff(-4, -6, 1.3, 15, 3.2, 0.035);
+addMistPuff(7, 6, 1.5, 13, 3.0, 0.028);
+scene.add(mistGroup);
 
 let lightningTimer = 8 + Math.random() * 8;
 let flash = 0;
@@ -1743,12 +2213,15 @@ const PERF_INFO = {
   mobile: MOBILE,
   qualityTiers: { high: QUALITY_TIERS.high.dprMax, medium: QUALITY_TIERS.medium.dprMax },
   msaa: composer.renderTarget1.samples,
-  rain: RAIN_COUNT,
+  rain: RAIN_COUNT + SNOW_COUNT,
+  rainLines: RAIN_COUNT,
+  snowFlakes: SNOW_COUNT,
   reflection: PERF.reflection,
   bloom: PERF.bloomStrength,
   shadow: sun.shadow.mapSize.x,
 };
 wet.excludeFromReflection(rain);
+wet.excludeFromReflection(snow, mistGroup);
 
 /* 碰撞体集合：轴对齐盒 */
 const colliders = [];
@@ -6394,17 +6867,60 @@ function animate() {
     r.beacon.intensity = 10 + Math.sin(performance.now() * 0.004) * 4;
   }
 
-  // 雨
+  // 雨夹雪
   const rp = rainGeo.attributes.position.array;
+  const rainDx = WIND.x * dt * 0.9;
+  const rainDz = WIND.z * dt * 0.9;
   for (let i = 0; i < RAIN_COUNT; i++) {
+    const len = rp[i * 6 + 1] - rp[i * 6 + 4];
     let y = rp[i * 6 + 1] - rainSpeed[i] * dt;
     if (y < 0.2) y = 20 + Math.random() * 8;
-    rp[i * 6 + 1] = y;
-    rp[i * 6 + 4] = y - 0.42;
+    let x0 = rp[i * 6] + rainDx;
+    let z0 = rp[i * 6 + 2] + rainDz;
+    if (x0 > 28) x0 -= 56; else if (x0 < -28) x0 += 56;
+    if (z0 > 28) z0 -= 56; else if (z0 < -28) z0 += 56;
+    const dx = rp[i * 6 + 3] - rp[i * 6];
+    const dz = rp[i * 6 + 5] - rp[i * 6 + 2];
+    rp[i * 6] = x0; rp[i * 6 + 1] = y; rp[i * 6 + 2] = z0;
+    rp[i * 6 + 3] = x0 + dx; rp[i * 6 + 4] = y - len; rp[i * 6 + 5] = z0 + dz;
   }
   rainGeo.attributes.position.needsUpdate = true;
   rain.position.x = camera.position.x;
   rain.position.z = camera.position.z;
+
+  // 雪片：慢速下落 + 风漂，接地后回到高空
+  const sp = snowGeo.attributes.position.array;
+  const snowDx = WIND.x * dt * 0.55;
+  const snowDz = WIND.z * dt * 0.42;
+  for (let i = 0; i < SNOW_COUNT; i++) {
+    let y = sp[i * 3 + 1] - snowSpeed[i] * dt;
+    if (y < 0.06) {
+      y = 20 + Math.random() * 6;
+      sp[i * 3] = (Math.random() - 0.5) * 46;
+      sp[i * 3 + 2] = (Math.random() - 0.5) * 46;
+    }
+    let x = sp[i * 3] + snowDx;
+    let z = sp[i * 3 + 2] + snowDz;
+    if (x > 23) x -= 46; else if (x < -23) x += 46;
+    if (z > 23) z -= 46; else if (z < -23) z += 46;
+    sp[i * 3] = x; sp[i * 3 + 1] = y; sp[i * 3 + 2] = z;
+  }
+  snowGeo.attributes.position.needsUpdate = true;
+  snow.position.x = camera.position.x;
+  snow.position.z = camera.position.z;
+  snowMat.uniforms.uTime.value = clock.elapsedTime;
+
+  // 薄雾缓慢漂移 + 呼吸
+  const mistT = clock.elapsedTime;
+  hazeTex.offset.x = mistT * 0.0032;
+  hazeTex.offset.y = mistT * 0.0019;
+  hazeSheet.material.opacity = 0.075 * (0.82 + 0.18 * Math.sin(mistT * 0.17));
+  for (const n of mistNodes) {
+    n.mesh.position.x = n.baseX + Math.sin(mistT * 0.11 * n.drift + n.phase) * 1.15;
+    n.mesh.position.z = n.baseZ + Math.cos(mistT * 0.08 * n.drift + n.phase * 1.3) * 0.75;
+    const pulse = 0.72 + 0.28 * Math.sin(mistT * 0.23 * n.drift + n.phase);
+    n.mesh.material.opacity = n.baseOpacity * pulse;
+  }
 
   // 闪电
   lightningTimer -= dt;

@@ -448,10 +448,10 @@ export function createAtmosphere({ THREE, scene, camera, renderer, sunDir, flare
   const dustGeo = new THREE.BufferGeometry();
   dustGeo.setAttribute('position', new THREE.BufferAttribute(dustPos, 3));
   const dustMat = new THREE.PointsMaterial({
-    size: 0.072,
+    size: 0.030,
     map: makeDotTexture(THREE),
     transparent: true,
-    opacity: 0.5,
+    opacity: 0.36,
     depthWrite: false,
     blending: THREE.AdditiveBlending,
     sizeAttenuation: true,
