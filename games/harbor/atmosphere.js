@@ -75,11 +75,11 @@ const SKY_FRAG = /* glsl */`
     vec2 sh = normalize(vec3(uSunDir.x, 0.0, uSunDir.z) + 1e-5).xz;
     float az = pow(max(dot(dh, sh), 0.0), 2.2);
     float band = exp(-up * 15.0) * (0.35 + 0.9 * az);
-    sky += uHorizonGlow * band * 0.16;
+    sky += uHorizonGlow * band * 0.12;
 
     // --- Mie halo around the sun
     float mie = pow(sd, 4.0) * 0.46 + pow(sd, 26.0) * 0.85 + pow(sd, 220.0) * 0.9;
-    sky += uHorizonGlow * mie * 0.45;
+    sky += uHorizonGlow * mie * 0.30;
 
     // --- soft cloud streaks projected on a plane (warm-lit near the sun)
     vec2 cuv = dir.xz / (up + 0.30);
@@ -94,10 +94,12 @@ const SKY_FRAG = /* glsl */`
     // --- sun disk + hot core
     float disk = smoothstep(0.99962, 0.99986, sd);
     float core = smoothstep(0.99985, 0.99996, sd);
-    vec3 sunCol = vec3(1.0, 0.87, 0.66);
+    vec3 sunCol = vec3(1.0, 0.90, 0.75);
     sky += sunCol * disk * 6.0 * uDisk;
     sky += vec3(1.0, 0.95, 0.85) * core * 8.0 * uDisk;
 
+    // 整体轻微去饱和，避免橙粉天空压过战术灰绿基调
+    sky = mix(vec3(dot(sky, vec3(0.2126, 0.7152, 0.0722))), sky, 0.84);
     gl_FragColor = vec4(sky, 1.0);
   }
 `;
@@ -299,13 +301,13 @@ export function createAtmosphere({ THREE, scene, camera, renderer, sunDir, flare
   const lin = (hex) => new THREE.Color(hex).convertSRGBToLinear();
   const skyUniforms = {
     uSunDir: { value: sun.clone() },
-    uZenith: { value: lin(0x6b8197) },
-    uMid: { value: lin(0xb2b9bd) },
-    uHorizon: { value: lin(0xecd5bb) },
-    uHorizonGlow: { value: lin(0xffd9ac) },
-    uGround: { value: lin(0x6f5b49) },
+    uZenith: { value: lin(0x56697c) },
+    uMid: { value: lin(0x94a0a9) },
+    uHorizon: { value: lin(0xc3c0b7) },
+    uHorizonGlow: { value: lin(0xe9c8ac) },
+    uGround: { value: lin(0x4f463b) },
     uTime: { value: 0 },
-    uDisk: { value: 0.52 },
+    uDisk: { value: 0.40 },
   };
   const sky = new THREE.Mesh(
     new THREE.SphereGeometry(60, 48, 32),
@@ -354,9 +356,9 @@ export function createAtmosphere({ THREE, scene, camera, renderer, sunDir, flare
   const haloGroup = new THREE.Group();
   group.add(haloGroup);
   const haloSpecs = [
-    { d: 300, s: 360, o: 0.085, c: 0xffc08a },
-    { d: 300, s: 180, o: 0.115, c: 0xffd6ac },
-    { d: 300, s: 74, o: 0.22, c: 0xfff2de },
+    { d: 300, s: 330, o: 0.042, c: 0xffc9a2 },
+    { d: 300, s: 170, o: 0.058, c: 0xffdcbe },
+    { d: 300, s: 70, o: 0.13, c: 0xfff2de },
   ];
   const halos = haloSpecs.map((sp) => {
     const m = new THREE.SpriteMaterial({

@@ -25,7 +25,7 @@ export function createDistance({
   THREE,
   scene,
   sunDir = null,
-  fogColor = 0xd3bda7,
+  fogColor = 0x9ba09e,
   haziness = 1.0,
 } = {}) {
   if (!THREE) throw new Error('createDistance: THREE is required');
@@ -54,6 +54,93 @@ export function createDistance({
   function markNoOcclude(obj) {
     obj.traverse((o) => { o.userData.noOcclude = true; });
     return obj;
+  }
+
+  /* shared grime map for the instanced mid-ground containers: neutral base so
+     each instance colour still reads, plus rust drips / streaks / bottom dirt */
+  function makeMidGrime() {
+    const W = 512, H = 256;
+    const c = document.createElement('canvas');
+    c.width = W; c.height = H;
+    const g = c.getContext('2d');
+    g.fillStyle = '#c6c6c6';
+    g.fillRect(0, 0, W, H);
+    let s = 991;
+    const rand = () => { s = (s * 1664525 + 1013904223) % 4294967296; return s / 4294967296; };
+
+    // faded panels / large blotches
+    for (let i = 0; i < 50; i++) {
+      const x = rand() * W, y = rand() * H, r = 14 + rand() * 70;
+      const grd = g.createRadialGradient(x, y, 0, x, y, r);
+      const dark = rand() > 0.5;
+      grd.addColorStop(0, dark ? 'rgba(40,36,32,.10)' : 'rgba(238,236,228,.08)');
+      grd.addColorStop(1, 'rgba(198,198,198,0)');
+      g.fillStyle = grd; g.fillRect(x - r, y - r, r * 2, r * 2);
+    }
+    // vertical rust drips from the top rail
+    for (let i = 0; i < 26; i++) {
+      const x = rand() * W, len = 20 + rand() * 150, w = 1 + rand() * 5;
+      const grd = g.createLinearGradient(0, 0, 0, len);
+      grd.addColorStop(0, `rgba(118,62,32,${0.18 + rand() * 0.28})`);
+      grd.addColorStop(0.55, `rgba(96,52,28,${0.08 + rand() * 0.16})`);
+      grd.addColorStop(1, 'rgba(96,52,28,0)');
+      g.fillStyle = grd; g.fillRect(x, 0, w, len);
+    }
+    // rust blooms at panel seams
+    for (let i = 0; i < 16; i++) {
+      const x = rand() * W, y = rand() * H, r = 3 + rand() * 12;
+      const grd = g.createRadialGradient(x, y, 0, x, y, r);
+      grd.addColorStop(0, `rgba(126,68,34,${0.20 + rand() * 0.24})`);
+      grd.addColorStop(1, 'rgba(126,68,34,0)');
+      g.fillStyle = grd; g.fillRect(x - r, y - r, r * 2, r * 2);
+    }
+    // chipped paint
+    for (let i = 0; i < 40; i++) {
+      const x = rand() * W, y = rand() * H, r = 1 + rand() * 3.4;
+      g.fillStyle = `rgba(150,150,148,${0.4 + rand() * 0.3})`;
+      g.beginPath(); g.ellipse(x, y, r, r * 0.7, rand() * 3, 0, 7); g.fill();
+    }
+    // bottom filth
+    const fil = g.createLinearGradient(0, H * 0.66, 0, H);
+    fil.addColorStop(0, 'rgba(24,20,16,0)');
+    fil.addColorStop(1, 'rgba(24,20,16,.52)');
+    g.fillStyle = fil; g.fillRect(0, H * 0.66, W, H * 0.34);
+    // faint vertical corrugation shading
+    for (let x = 0; x < W; x += 10) {
+      g.fillStyle = (x / 10) % 2 ? 'rgba(0,0,0,.045)' : 'rgba(255,255,255,.035)';
+      g.fillRect(x, 0, 5, H);
+    }
+    const t = new THREE.CanvasTexture(c);
+    t.colorSpace = THREE.SRGBColorSpace;
+    t.wrapS = t.wrapT = THREE.RepeatWrapping;
+    t.anisotropy = 4;
+    return t;
+  }
+
+  /* vertical corrugation normal for the same containers */
+  function makeRibNormal() {
+    const S = 128;
+    const c = document.createElement('canvas');
+    c.width = c.height = S;
+    const g = c.getContext('2d');
+    const img = g.createImageData(S, S);
+    const periods = 16;
+    for (let y = 0; y < S; y++) {
+      for (let x = 0; x < S; x++) {
+        const u = x / S;
+        const nx = -Math.cos(u * Math.PI * 2 * periods) * 0.85;
+        const len = Math.hypot(nx, 1);
+        const i = (y * S + x) * 4;
+        img.data[i] = Math.round((nx / len * 0.5 + 0.5) * 255);
+        img.data[i + 1] = 128;
+        img.data[i + 2] = Math.round((1 / len * 0.5 + 0.5) * 255);
+        img.data[i + 3] = 255;
+      }
+    }
+    g.putImageData(img, 0, 0);
+    const t = new THREE.CanvasTexture(c);
+    t.wrapS = t.wrapT = THREE.RepeatWrapping;
+    return t;
   }
 
   /** build one InstancedMesh from a list of {m: Matrix4, c: Color} */
@@ -169,7 +256,7 @@ export function createDistance({
 
   /** add a slab building with a window grid on its +Z facade */
   function slab(x, z, w, d, h, tone, t, winDensity, litChance) {
-    const col = aerial(tone, t);
+    const col = aerial(tone, t).multiplyScalar(0.78);
     bodyList.push({ m: mat4(x, h / 2, z, w, h, d), c: col });
     // flat roof cap
     roofList.push({ m: mat4(x, h + 0.18, z, w + 0.6, 0.36, d + 0.6), c: col.clone().multiplyScalar(0.82) });
@@ -430,7 +517,7 @@ export function createDistance({
   mid.name = 'mid-ground';
   group.add(mid);
 
-  const MID_PALETTE = [0x7a3a30, 0x35505f, 0x415438, 0x86602f, 0x5c3040, 0x545a60, 0x6b4534];
+  const MID_PALETTE = [0x6b3d35, 0x364b58, 0x43503c, 0x74603f, 0x543a44, 0x4e5357, 0x5f473b];
   const bodyGeo = new THREE.BoxGeometry(1, 1, 1);
   const bodyList2 = [];
   const trimList = [];
@@ -491,7 +578,12 @@ export function createDistance({
     for (let lv = 0; lv < h; lv++) midContainer(x, 32 + rr(-0.2, 0.2), i % 4 === 0 ? 12.19 : 6.06, lv * 2.6, 0, col);
   }
 
-  const midMat = new THREE.MeshStandardMaterial({ roughness: 0.66, metalness: 0.3, vertexColors: false });
+  const midGrime = makeMidGrime();
+  const midRib = makeRibNormal();
+  const midMat = new THREE.MeshStandardMaterial({
+    map: midGrime, roughness: 0.68, metalness: 0.26, envMapIntensity: 0.5,
+    normalMap: midRib, normalScale: new THREE.Vector2(0.45, 0.45),
+  });
   instanced(bodyGeo, midMat, bodyList2, { cast: true, receive: true, parent: mid });
   const trimMat2 = new THREE.MeshStandardMaterial({ roughness: 0.7, metalness: 0.45 });
   instanced(bodyGeo, trimMat2, trimList, { cast: true, receive: true, parent: mid });

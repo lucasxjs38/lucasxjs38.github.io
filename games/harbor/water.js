@@ -398,7 +398,7 @@ const FRAG = /* glsl */`
 
     // broken glints inside the sun path
     float glint = smoothstep(0.50, 0.84, grain) * smoothstep(0.10, 0.55, reflLum);
-    refl *= 1.0 + glint * 1.05 * sheen;
+    refl *= 1.0 + glint * 0.50 * sheen;
 
     // fine wet-asphalt speckle: breaks the sun's mirror image into a
     // shimmering path instead of one smooth blob
@@ -406,12 +406,12 @@ const FRAG = /* glsl */`
     float sp2 = vnoise(q * 6.5 + vec2(uTime * 0.03, 11.0));
     float sp3 = vnoise(q * 61.0 + 5.0);
     float sn = sp1 * 0.50 + sp2 * 0.34 + sp3 * 0.16;
-    float speck = mix(0.22, 2.10, smoothstep(0.24, 0.78, sn));
+    float speck = mix(0.45, 1.55, smoothstep(0.24, 0.78, sn));
     float speckAmt = smoothstep(0.03, 0.24, reflLum) * (0.30 + 0.70 * sheen);
     refl *= mix(1.0, speck, speckAmt);
 
     // soft shoulder on the sun's core so the tone map keeps the grain
-    refl = refl / (1.0 + max(vec3(0.0), refl - 0.95) * 0.9);
+    refl = refl / (1.0 + max(vec3(0.0), refl - 0.55) * 1.5);
 
     /* --- water tint / thin-film colour shift ---------------------- */
     vec3 tinted = mix(refl, refl * vec3(1.00, 0.985, 0.95), 0.55);
@@ -432,7 +432,7 @@ const FRAG = /* glsl */`
     alpha *= 0.55 + 0.45 * wet;
     alpha += ringA * (0.35 + 0.65 * wet) * 0.26;
     alpha = max(alpha, 0.025 * graze * sheen);
-    alpha = clamp(alpha, 0.0, 0.42);
+    alpha = clamp(alpha, 0.0, 0.36);
 
     // never let the overlay's own plane edge show as a hard line
     vec2 edgeD = vec2(uHalfSize - abs(q.x), uHalfSize - abs(q.y));
@@ -638,7 +638,7 @@ const PUDDLE_FRAG = /* glsl */`
 
     float alpha = edge * (0.27 + 0.28 * fres);
     alpha += edge * ringA * 0.16;
-    alpha = clamp(alpha, 0.0, 0.42);
+    alpha = clamp(alpha, 0.0, 0.36);
 
     float fogAmt = 0.0;
     if (uFogMode > 0.5 && uFogMode < 1.5) {

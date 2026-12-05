@@ -68,9 +68,9 @@ export function createYardProps({ THREE, scene }) {
   const containerTex = canvasTex(512, 256, (g, w, h) => {
     // faded oxide red base
     const base = g.createLinearGradient(0, 0, 0, h);
-    base.addColorStop(0, '#7d4034');
-    base.addColorStop(0.55, '#6e382d');
-    base.addColorStop(1, '#4b2620');
+    base.addColorStop(0, '#6f423a');
+    base.addColorStop(0.55, '#623a33');
+    base.addColorStop(1, '#452a25');
     g.fillStyle = base; g.fillRect(0, 0, w, h);
     // vertical corrugation
     for (let x = 0; x < w; x += 16) {
@@ -158,6 +158,35 @@ export function createYardProps({ THREE, scene }) {
       g.fillStyle = `rgba(${90 + Math.random() * 40},${60 + Math.random() * 30},40,${0.05 + Math.random() * 0.16})`;
       g.fillRect(Math.random() * w, Math.random() * h, 1 + Math.random() * 3, 1 + Math.random() * 2);
     }
+    // 掉漆露钢：边缘不规则的灰钢斑 + 深色描边 + 锈晕
+    for (let i = 0; i < 34; i++) {
+      const cx = Math.random() * w, cy = Math.random() * h;
+      const r = 1.1 + Math.random() * 4.4;
+      g.beginPath();
+      const N = 5 + (Math.random() * 5 | 0);
+      for (let k = 0; k < N; k++) {
+        const a = k / N * Math.PI * 2;
+        const rr = r * (0.5 + Math.random() * 0.8);
+        const px = cx + Math.cos(a) * rr, py = cy + Math.sin(a) * rr * 0.8;
+        k ? g.lineTo(px, py) : g.moveTo(px, py);
+      }
+      g.closePath();
+      g.fillStyle = `rgba(${104 + Math.random() * 34 | 0},${104 + Math.random() * 32 | 0},${102 + Math.random() * 30 | 0},${0.55 + Math.random() * 0.3})`;
+      g.fill();
+      g.strokeStyle = `rgba(58,46,36,${0.4 + Math.random() * 0.35})`;
+      g.lineWidth = 0.8;
+      g.stroke();
+      g.strokeStyle = `rgba(120,72,40,${0.10 + Math.random() * 0.16})`;
+      g.beginPath(); g.arc(cx, cy, r * 1.7, 0, Math.PI * 2); g.stroke();
+    }
+    // 细划痕
+    for (let i = 0; i < 26; i++) {
+      const x = Math.random() * w, y = Math.random() * h;
+      g.strokeStyle = `rgba(226,224,214,${0.05 + Math.random() * 0.10})`;
+      g.lineWidth = 0.6;
+      g.beginPath(); g.moveTo(x, y);
+      g.lineTo(x + 4 + Math.random() * 26, y + (Math.random() - 0.5) * 5); g.stroke();
+    }
     // bottom dust
     const dust = g.createLinearGradient(0, h - 70, 0, h);
     dust.addColorStop(0, 'rgba(64,58,46,0)');
@@ -226,7 +255,7 @@ export function createYardProps({ THREE, scene }) {
     new THREE.MeshStandardMaterial({ color, roughness, metalness, ...extra });
 
   const M = {
-    yellow: new THREE.MeshStandardMaterial({ map: paintTex, color: 0xe0a81c, roughness: 0.56, metalness: 0.26, envMapIntensity: 0.8 }),
+    yellow: new THREE.MeshStandardMaterial({ map: paintTex, color: 0x9d8232, roughness: 0.72, metalness: 0.2, envMapIntensity: 0.45 }),
     yellowDark: std(0x8d6b14, 0.7, 0.3),
     hazard: new THREE.MeshStandardMaterial({ map: hazardTex, roughness: 0.62, metalness: 0.25 }),
     steel: std(0x9aa3a8, 0.46, 0.75),
@@ -236,7 +265,7 @@ export function createYardProps({ THREE, scene }) {
     concrete: new THREE.MeshStandardMaterial({ map: concreteTex, color: 0xbfbfb8, roughness: 0.92, metalness: 0.03 }),
     wood: new THREE.MeshStandardMaterial({ map: woodTex, color: 0xb99a72, roughness: 0.9, metalness: 0.02 }),
     cardboard: std(0x8a6a44, 0.88, 0.02),
-    orange: std(0xd4561c, 0.72, 0.06),
+    orange: std(0x9d4d28, 0.76, 0.06),
     white: new THREE.MeshStandardMaterial({ map: paintTex, color: 0xd6d0c2, roughness: 0.68, metalness: 0.05 }),
     glass: std(0x10171c, 0.34, 0.35, { envMapIntensity: 0.55 }),
     cable: std(0x24282c, 0.78, 0.25),

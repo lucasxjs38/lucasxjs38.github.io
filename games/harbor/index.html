@@ -602,7 +602,6 @@
   </div>
 </div>
 
-<div id="vignette" style="position:fixed;inset:0;pointer-events:none;z-index:7;box-shadow:inset 0 0 180px 20px rgba(0,0,0,.34)"></div>
 <div id="mobileHint">这个训练场需要键盘和鼠标，请在电脑上打开。</div>
 
 <script type="importmap">
@@ -739,8 +738,8 @@ const MOBILE = IS_TOUCH;
 document.body.classList.toggle('mobile', MOBILE);
 
 const PERF = MOBILE
-  ? { dprCap: 1.5, rain: 300, reflection: 768, bloomStrength: 0.32, bloomRadius: 0.40, dust: 240 }
-  : { dprCap: 1.75, rain: 650, reflection: 1536, bloomStrength: 0.44, bloomRadius: 0.46, dust: 520 };
+  ? { dprCap: 1.5, rain: 300, reflection: 768, bloomStrength: 0.26, bloomRadius: 0.46, dust: 240 }
+  : { dprCap: 1.75, rain: 650, reflection: 1536, bloomStrength: 0.36, bloomRadius: 0.52, dust: 520 };
 
 /* =========================================================
    2. 场景 / 相机 / 渲染器
@@ -752,11 +751,11 @@ renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = MOBILE ? THREE.PCFShadowMap : THREE.PCFSoftShadowMap;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
-renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMapping = THREE.NoToneMapping;
 renderer.toneMappingExposure = 1.0;
 
 const scene = new THREE.Scene();
-scene.fog = new THREE.FogExp2(0xd3bda7, 0.0106);
+scene.fog = new THREE.FogExp2(0x9ba09e, 0.0066);
 
 const pmrem = new THREE.PMREMGenerator(renderer);
 scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
@@ -769,7 +768,7 @@ camera.rotation.order = 'YXZ';
 
 const composer = new EffectComposer(renderer);
 composer.addPass(new RenderPass(scene, camera));
-const bloom = new UnrealBloomPass(new THREE.Vector2(window.innerWidth / 2, window.innerHeight / 2), PERF.bloomStrength, PERF.bloomRadius, 1.3);
+const bloom = new UnrealBloomPass(new THREE.Vector2(window.innerWidth / 2, window.innerHeight / 2), PERF.bloomStrength, PERF.bloomRadius, 1.65);
 composer.addPass(bloom);
 
 const flareU = createFlareUniforms(THREE);
@@ -777,6 +776,13 @@ const gradePass = new ShaderPass({
   uniforms: {
     tDiffuse: { value: null },
     time: { value: 0 },
+    uRes: { value: new THREE.Vector2(1, 1) },
+    uExposure: { value: 1.04 },
+    uVignette: { value: 0.36 },
+    uGrain: { value: 0.014 },
+    uCA: { value: 0.0015 },
+    uSat: { value: 0.84 },
+    uContrast: { value: 0.24 },
     uSunScreen: flareU.uSunScreen,
     uSunVis: flareU.uSunVis,
     uAspect: flareU.uAspect,
@@ -786,7 +792,19 @@ const gradePass = new ShaderPass({
   vertexShader: `varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }`,
   fragmentShader: `
     uniform sampler2D tDiffuse; uniform float time; varying vec2 vUv;
+    uniform vec2  uRes;
+    uniform float uExposure;
+    uniform float uVignette;
+    uniform float uGrain;
+    uniform float uCA;
+    uniform float uSat;
+    uniform float uContrast;
     ${FLARE_GLSL}
+    float hash12(vec2 p) {
+      vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+      p3 += dot(p3, p3.yzx + 33.33);
+      return fract((p3.x + p3.y) * p3.z);
+    }
     vec3 godRays(vec2 uv) {
       if (uSunVis <= 0.004) return vec3(0.0);
       vec2 toSun = uSunScreen - uv;
@@ -799,38 +817,66 @@ const gradePass = new ShaderPass({
         acc += max(sm - vec3(0.52), 0.0) * (1.0 - k) * (1.0 - k);
       }
       acc /= 9.0;
-      return acc * vec3(1.03, 0.94, 0.80) * 1.55 * uSunVis * exp(-d * 0.95);
+      return acc * vec3(1.02, 0.95, 0.84) * 1.10 * uSunVis * exp(-d * 0.95);
     }
-    vec3 filmic(vec3 x) {
-      // gentle S-curve, keeps golden hour from going milky
-      vec3 s = smoothstep(vec3(0.0), vec3(1.0), clamp(x, 0.0, 1.0));
-      return mix(x, s, 0.26);
+    vec3 aces(vec3 x) {
+      // Narkowicz ACES fit, slightly lifted shoulder
+      return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+    }
+    vec3 toSRGB(vec3 c) {
+      c = clamp(c, 0.0, 1.0);
+      return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
     }
     void main(){
       vec2 uv = vUv;
       vec2 d = uv - 0.5;
       float r2 = dot(d, d);
-      float ca = 0.0022 * r2;
+      // mild radial CA, edges only
+      float ca = uCA * smoothstep(0.10, 0.62, r2);
       vec3 col;
       col.r = texture2D(tDiffuse, uv + d * ca).r;
       col.g = texture2D(tDiffuse, uv).g;
       col.b = texture2D(tDiffuse, uv - d * ca).b;
 
-      // filmic contrast + warm highlights / neutral-cool shadows (no teal push)
-      col = filmic(col * 1.045 + 0.012);
+      vec3 rays  = godRays(uv);
+      vec3 flare = flareLayer(uv);
+
+      // --- HDR -> display: own ACES + sRGB so the grade works in display space
+      col = toSRGB(aces(max(col, 0.0) * uExposure));
+
+      // Filmic S-curve: soft toe, firm shoulder, keeps mids crisp.
+      col = mix(col, smoothstep(0.0, 1.0, col), uContrast);
+      col = (col - 0.44) * 1.05 + 0.44;
+
+      // Split tone: cool blue-grey shadows, warm neutral highlights.
+      // Both are luminance-masked and low-amplitude, so no orange/teal cast.
       float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
-      col = mix(col, col * vec3(1.055, 1.005, 0.935), smoothstep(0.35, 1.0, luma) * 0.85);
-      col = mix(col, col * vec3(0.995, 1.0, 1.005), smoothstep(0.32, 0.0, luma) * 0.5);
-      col = pow(max(col, 0.0), vec3(1.035, 1.0, 0.975));
+      col *= mix(vec3(1.0), vec3(0.935, 0.985, 1.075), (1.0 - smoothstep(0.0, 0.52, luma)) * 0.55);
+      col *= mix(vec3(1.0), vec3(1.055, 1.008, 0.945), smoothstep(0.40, 1.0, luma) * 0.60);
 
-      // lens flare sits under the grade so it inherits the same response
-      col += flareLayer(uv) * 0.55;
-      col += godRays(uv);
+      // Desaturate greens a touch harder than the rest (military palette).
+      luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
+      col = mix(vec3(luma), col, uSat);
+      float green = clamp(col.g - max(col.r, col.b), 0.0, 1.0);
+      col = mix(col, vec3(luma), clamp(green * 2.4, 0.0, 0.42));
 
-      float vig = smoothstep(1.02, 0.20, r2 * 1.55);
-      col *= vig;
-      float grain = fract(sin(dot(uv * (1.0 + fract(time)), vec2(12.9898, 78.233))) * 43758.5453);
-      col += (grain - 0.5) * 0.022;
+      // Slight cool lift in the deepest blacks, no milky haze.
+      col += vec3(0.0035, 0.0055, 0.0090) * (1.0 - smoothstep(0.0, 0.18, luma));
+
+      // Lens flare / god rays added after the curve, modest and warm.
+      col += flare * 0.30;
+      col += rays * 0.30;
+
+      // Optical vignette (single, no CSS overlay).
+      float dcorner = length(d) * 1.41421356;
+      col *= 1.0 - uVignette * smoothstep(0.30, 1.02, dcorner);
+
+      // Fine per-pixel sensor grain, stronger in mids than clipped areas.
+      vec2 gp = floor(uv * uRes);
+      float n = hash12(gp + vec2(fract(time) * 137.0, fract(time) * 71.0));
+      float grainMask = 0.45 + 0.55 * (1.0 - smoothstep(0.55, 1.0, luma));
+      col += (n - 0.5) * uGrain * grainMask * 2.0;
+
       gl_FragColor = vec4(max(col, 0.0), 1.0);
     }`,
 });
@@ -841,18 +887,18 @@ gradePass.uniforms.uSunVis = flareU.uSunVis;
 gradePass.uniforms.uAspect = flareU.uAspect;
 gradePass.uniforms.uFlareStrength = flareU.uFlareStrength;
 gradePass.uniforms.uStreak = flareU.uStreak;
-composer.addPass(new OutputPass());
+renderer.getDrawingBufferSize(gradePass.uniforms.uRes.value);
 
 /* =========================================================
    3. 灯光 · 材质 · 场景搭建
    ========================================================= */
-const hemi = new THREE.HemisphereLight(0xc8bda8, 0x5e4a35, 0.62);
-const amb = new THREE.AmbientLight(0x8d8474, 0.20);
+const hemi = new THREE.HemisphereLight(0xa9c1d8, 0x4a4238, 0.86);
+const amb = new THREE.AmbientLight(0x8794a6, 0.29);
 scene.add(amb);
 scene.add(hemi);
 
-const sun = new THREE.DirectionalLight(0xffbe78, 3.0);
-sun.position.set(-30, 16, -40);
+const sun = new THREE.DirectionalLight(0xffc089, 4.0);
+sun.position.set(-38, 13.0, -32);
 sun.castShadow = true;
 sun.shadow.mapSize.set(1024, 1024);
 sun.shadow.camera.left = -30;
@@ -864,9 +910,14 @@ sun.shadow.camera.far = 90;
 sun.shadow.bias = -0.0008;
 scene.add(sun);
 
-const fill = new THREE.DirectionalLight(0x9fb8ff, 0.45);
-fill.position.set(-16, 12, -12);
+const fill = new THREE.DirectionalLight(0x9fb0c8, 0.26);
+fill.position.set(-16, 10, -12);
 scene.add(fill);
+
+// 低角度反弹光：湿地面/天空把光反打到朝镜头的立面，避免逆光下正面死黑
+const bounce = new THREE.DirectionalLight(0xd8c3a6, 0.30);
+bounce.position.set(6, 2.2, 24);
+scene.add(bounce);
 
 const neonLights = [];
 const MAT_LAMP = new THREE.MeshStandardMaterial({ color: 0x3a3f46, roughness: 0.7, metalness: 0.6 });
@@ -953,6 +1004,38 @@ function concreteDraw(seedOffset) {
       g.beginPath(); g.moveTo(i * s / 4, 0); g.lineTo(i * s / 4, s); g.stroke();
       g.beginPath(); g.moveTo(0, i * s / 4); g.lineTo(s, i * s / 4); g.stroke();
     }
+    // 裂缝：不规则折线 + 浅色崩边
+    for (let c = 0; c < 5; c++) {
+      let x = rnd() * s, y = rnd() * s;
+      if (c % 2) x = rnd() > 0.5 ? s * 0.99 : 0.01;
+      else y = rnd() > 0.5 ? s * 0.99 : 0.01;
+      const segs = 4 + (rnd() * 7 | 0);
+      let a = rnd() * Math.PI * 2;
+      const pts = [[x, y]];
+      for (let k = 0; k < segs; k++) {
+        a += (rnd() - 0.5) * 1.1;
+        x += Math.cos(a) * (6 + rnd() * 22);
+        y += Math.sin(a) * (6 + rnd() * 22);
+        x = Math.max(1, Math.min(s - 1, x));
+        y = Math.max(1, Math.min(s - 1, y));
+        pts.push([x, y]);
+      }
+      g.lineJoin = 'round';
+      g.strokeStyle = 'rgba(226,226,222,.16)';
+      g.lineWidth = 2.6;
+      g.beginPath(); pts.forEach((p, i) => (i ? g.lineTo(p[0] + 1, p[1] + 1) : g.moveTo(p[0] + 1, p[1] + 1))); g.stroke();
+      g.strokeStyle = 'rgba(46,48,52,.62)';
+      g.lineWidth = 0.9 + rnd() * 0.8;
+      g.beginPath(); pts.forEach((p, i) => (i ? g.lineTo(p[0], p[1]) : g.moveTo(p[0], p[1]))); g.stroke();
+      // 分叉
+      if (pts.length > 3 && rnd() > 0.4) {
+        const [bx, by] = pts[(rnd() * (pts.length - 2) | 0) + 1];
+        const ba = a + (rnd() > 0.5 ? 1 : -1) * (0.5 + rnd() * 0.6);
+        g.beginPath(); g.moveTo(bx, by);
+        g.lineTo(bx + Math.cos(ba) * (8 + rnd() * 20), by + Math.sin(ba) * (8 + rnd() * 20));
+        g.strokeStyle = 'rgba(52,54,58,.45)'; g.lineWidth = 0.8; g.stroke();
+      }
+    }
     // 污渍
     for (let i = 0; i < 14; i++) {
       const x = rnd() * s, y = rnd() * s, r = 8 + rnd() * 30;
@@ -963,6 +1046,128 @@ function concreteDraw(seedOffset) {
       g.beginPath(); g.arc(x, y, r, 0, Math.PI * 2); g.fill();
     }
   };
+}
+
+/* 湿沥青地坪：大块色差 + 骨料颗粒 + 裂缝 + 伸缩缝，颗粒对比压得很低 */
+function asphaltDraw(seedOffset = 1) {
+  return (g, s) => {
+    g.fillStyle = '#83898f';
+    g.fillRect(0, 0, s, s);
+    const rnd = mulberry32(4000 + seedOffset);
+
+    // 大尺度补丁 / 油污 / 干湿差
+    for (let i = 0; i < 70; i++) {
+      const x = rnd() * s, y = rnd() * s, r = 12 + rnd() * 90;
+      const grd = g.createRadialGradient(x, y, 0, x, y, r);
+      const dark = rnd() > 0.42;
+      grd.addColorStop(0, dark ? 'rgba(38,40,43,.16)' : 'rgba(178,182,186,.09)');
+      grd.addColorStop(1, 'rgba(128,132,136,0)');
+      g.fillStyle = grd; g.fillRect(x - r, y - r, r * 2, r * 2);
+    }
+
+    // 骨料：低对比小点，不再形成高光噪点
+    for (let i = 0; i < 2400; i++) {
+      const v = 128 + Math.floor(rnd() * 44);
+      g.fillStyle = 'rgba(' + v + ',' + (v + 1) + ',' + (v + 2) + ',' + (0.04 + rnd() * 0.09) + ')';
+      const x = rnd() * s, y = rnd() * s, r = 0.6 + rnd() * 2.0;
+      g.fillRect(x, y, r, r);
+    }
+    // 细砂亮点
+    for (let i = 0; i < 500; i++) {
+      g.fillStyle = 'rgba(196,198,200,' + (0.05 + rnd() * 0.10) + ')';
+      g.fillRect(rnd() * s, rnd() * s, 1, 1);
+    }
+
+    // 伸缩缝
+    g.strokeStyle = 'rgba(44,46,49,.62)';
+    g.lineWidth = 1.6;
+    for (let i = 1; i < 4; i++) {
+      g.beginPath(); g.moveTo(i * s / 4, 0); g.lineTo(i * s / 4, s); g.stroke();
+      g.beginPath(); g.moveTo(0, i * s / 4); g.lineTo(s, i * s / 4); g.stroke();
+    }
+    g.strokeStyle = 'rgba(178,180,182,.10)';
+    g.lineWidth = 2.6;
+    for (let i = 1; i < 4; i++) {
+      g.beginPath(); g.moveTo(i * s / 4 + 1.6, 0); g.lineTo(i * s / 4 + 1.6, s); g.stroke();
+    }
+
+    // 裂缝
+    for (let c = 0; c < 4; c++) {
+      let x = rnd() * s, y = rnd() * s;
+      let a = rnd() * Math.PI * 2;
+      const pts = [[x, y]];
+      for (let k = 0; k < 6; k++) {
+        a += (rnd() - 0.5) * 1.0;
+        x = Math.max(1, Math.min(s - 1, x + Math.cos(a) * (8 + rnd() * 26)));
+        y = Math.max(1, Math.min(s - 1, y + Math.sin(a) * (8 + rnd() * 26)));
+        pts.push([x, y]);
+      }
+      g.lineJoin = 'round';
+      g.strokeStyle = 'rgba(34,36,39,.55)';
+      g.lineWidth = 0.8 + rnd() * 0.7;
+      g.beginPath(); pts.forEach((p, i) => (i ? g.lineTo(p[0], p[1]) : g.moveTo(p[0], p[1]))); g.stroke();
+      g.strokeStyle = 'rgba(190,192,194,.10)';
+      g.lineWidth = 2.2;
+      g.beginPath(); pts.forEach((p, i) => (i ? g.lineTo(p[0] + 1.4, p[1] + 1.4) : g.moveTo(p[0] + 1.4, p[1] + 1.4))); g.stroke();
+    }
+
+    // 轮胎橡胶痕：宽而淡的横条
+    for (let i = 0; i < 8; i++) {
+      const y = rnd() * s, w = 40 + rnd() * 160, h = 3 + rnd() * 7;
+      const grd = g.createLinearGradient(0, y, 0, y + h);
+      grd.addColorStop(0, 'rgba(24,25,27,0)');
+      grd.addColorStop(0.5, 'rgba(24,25,27,.13)');
+      grd.addColorStop(1, 'rgba(24,25,27,0)');
+      g.fillStyle = grd; g.fillRect(rnd() * s, y, w, h);
+    }
+  };
+}
+
+/* 程序化法线：分形值噪声 -> 高度场 -> 法线贴图（线性空间） */
+function noiseNormalMap(size = 512, freq = 7, strength = 2.0, seed = 1) {
+  const c = document.createElement('canvas');
+  c.width = c.height = size;
+  const g = c.getContext('2d');
+  const img = g.createImageData(size, size);
+  const rnd = mulberry32(seed);
+  // value-noise lattice, wrapped so the texture tiles
+  const L = 64;
+  const lattice = new Float32Array(L * L);
+  for (let i = 0; i < L * L; i++) lattice[i] = rnd();
+  const at = (x, y) => lattice[((y % L) + L) % L * L + (((x % L) + L) % L)];
+  const smooth = (t) => t * t * (3 - 2 * t);
+  const noise = (x, y) => {
+    const xi = Math.floor(x), yi = Math.floor(y);
+    const xf = smooth(x - xi), yf = smooth(y - yi);
+    const a = at(xi, yi), b = at(xi + 1, yi), cc = at(xi, yi + 1), d = at(xi + 1, yi + 1);
+    return (a + (b - a) * xf) * (1 - yf) + (cc + (d - cc) * xf) * yf;
+  };
+  const h = (x, y) => {
+    let v = 0, amp = 0.55, f = freq / size;
+    for (let o = 0; o < 4; o++) {
+      v += noise(x * f * L / 8, y * f * L / 8) * amp;
+      amp *= 0.5; f *= 2.1;
+    }
+    return v;
+  };
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const e = 1.2;
+      const dx = (h(x + e, y) - h(x - e, y)) * strength * 12;
+      const dy = (h(x, y + e) - h(x, y - e)) * strength * 12;
+      const len = Math.hypot(dx, dy, 1);
+      const i = (y * size + x) * 4;
+      img.data[i] = Math.round((-dx / len * 0.5 + 0.5) * 255);
+      img.data[i + 1] = Math.round((-dy / len * 0.5 + 0.5) * 255);
+      img.data[i + 2] = Math.round((1 / len * 0.5 + 0.5) * 255);
+      img.data[i + 3] = 255;
+    }
+  }
+  g.putImageData(img, 0, 0);
+  const t = new THREE.CanvasTexture(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.anisotropy = 8;
+  return t;
 }
 
 function metalDraw(seedOffset) {
@@ -991,18 +1196,29 @@ function metalDraw(seedOffset) {
   };
 }
 
-const floorTex = canvasTexture(512, concreteDraw(1), 10, 10);
+const floorTex = canvasTexture(512, asphaltDraw(1), 10, 10);
 const floorRough = canvasTexture(512, (g, s) => {
-  g.fillStyle = '#d8d8d8'; g.fillRect(0, 0, s, s);
+  g.fillStyle = '#c4c4c4'; g.fillRect(0, 0, s, s);
   const rnd = mulberry32(3001);
-  for (let i = 0; i < 2600; i++) {
-    const v = 170 + Math.floor(rnd() * 80);
-    g.fillStyle = 'rgb(' + v + ',' + v + ',' + v + ')';
-    g.fillRect(rnd() * s, rnd() * s, 2, 2);
+  // 大尺度干湿斑块：低频粗糙度变化，避免逐像素高光噪点
+  for (let i = 0; i < 110; i++) {
+    const x = rnd() * s, y = rnd() * s, r = 18 + rnd() * 95;
+    const grd = g.createRadialGradient(x, y, 0, x, y, r);
+    const dark = rnd() > 0.45;
+    grd.addColorStop(0, dark ? 'rgba(120,120,120,.22)' : 'rgba(226,226,226,.18)');
+    grd.addColorStop(1, 'rgba(196,196,196,0)');
+    g.fillStyle = grd; g.fillRect(x - r, y - r, r * 2, r * 2);
+  }
+  for (let i = 0; i < 1200; i++) {
+    const v = 175 + Math.floor(rnd() * 45);
+    g.fillStyle = 'rgba(' + v + ',' + v + ',' + v + ',.18)';
+    g.fillRect(rnd() * s, rnd() * s, 2 + rnd() * 2, 2 + rnd() * 2);
   }
 }, 10, 10, false);
 const wallTex = canvasTexture(512, concreteDraw(2), 3, 1);
 const metalTex = canvasTexture(256, metalDraw(3), 1, 1);
+const wallNormal = noiseNormalMap(512, 6, 1.1, 3002);
+wallNormal.repeat.set(3, 1);
 
 // ---------------------------------------------------------------
 // 集装箱风化皮质感（全程序化 canvas，无外部贴图）
@@ -1066,7 +1282,7 @@ function makeContainerSkin({ hex, seed = 1, periods = 16, stencil = 'SLNU', W = 
   const rg = rv.getContext('2d');
   const rnd = mulberry32(seed);
 
-  const base = rgbSat(rgbShift(hexRgb(hex), 6), 0.86);       // 褪色：降饱和、提一点明度
+  const base = rgbSat(rgbShift(hexRgb(hex), 6), 0.76);       // 褪色：降饱和、提一点明度
   const dark = rgbShift(base, -34);
   const lite = rgbMix(base, [255, 248, 236], 0.22);
   const rust = rgbMix(RUST_DEEP, RUST_LIT, 0.45);
@@ -1137,9 +1353,9 @@ function makeContainerSkin({ hex, seed = 1, periods = 16, stencil = 'SLNU', W = 
     for (let i = 0; i < n; i++) {
       const sx = x + (rnd() - 0.5) * wid * 1.8;
       const hh = len * (0.25 + rnd() * 0.9);
-      const ww = 0.7 + rnd() * 2.6;
+      const ww = 1.0 + rnd() * 3.8;
       const gr = g.createLinearGradient(0, y0, 0, y0 + hh);
-      gr.addColorStop(0, rgbCss(rust, (0.10 + rnd() * 0.26) * strength));
+      gr.addColorStop(0, rgbCss(rnd() > 0.35 ? RUST_LIT : rust, (0.18 + rnd() * 0.34) * strength));
       gr.addColorStop(0.6, rgbCss(rgbShift(rust, -18), (0.05 + rnd() * 0.14) * strength));
       gr.addColorStop(1, rgbCss(rgbShift(rust, -26), 0));
       g.fillStyle = gr; g.fillRect(sx, y0, ww, hh);
@@ -1173,6 +1389,22 @@ function makeContainerSkin({ hex, seed = 1, periods = 16, stencil = 'SLNU', W = 
     paintRust(x, H * (0.1 + rnd() * 0.5), 40 + rnd() * 120, 1.6 + rnd() * 4, 0.5 + rnd() * 0.5);
   }
 
+  // 4.5) 长锈痕：顶梁/门缝垂下的宽锈条（近景可读）
+  for (let i = 0; i < 10; i++) {
+    const x = rnd() * W;
+    const hh = H * (0.22 + rnd() * 0.58);
+    const ww = 2.5 + rnd() * 8;
+    const gr = g.createLinearGradient(0, 0, 0, hh);
+    gr.addColorStop(0, rgbCss(RUST_LIT, 0.34 + rnd() * 0.22));
+    gr.addColorStop(0.4, rgbCss(rust, 0.20 + rnd() * 0.16));
+    gr.addColorStop(1, rgbCss(rgbShift(rust, -22), 0));
+    g.fillStyle = gr; g.fillRect(x, 0, ww, hh);
+    const rgr = rg.createLinearGradient(0, 0, 0, hh);
+    rgr.addColorStop(0, 'rgba(238,238,238,0.82)');
+    rgr.addColorStop(1, 'rgba(238,238,238,0)');
+    rg.fillStyle = rgr; rg.fillRect(x, 0, ww, hh);
+  }
+
   // 5) 掉漆露钢
   const chip = (cx, cy, r) => {
     g.beginPath();
@@ -1184,7 +1416,7 @@ function makeContainerSkin({ hex, seed = 1, periods = 16, stencil = 'SLNU', W = 
       i ? g.lineTo(px, py) : g.moveTo(px, py);
     }
     g.closePath();
-    g.fillStyle = rgbCss(rgbShift(STEEL_CHIP, -12 + rnd() * 26), 0.92);
+    g.fillStyle = rgbCss(rgbShift(STEEL_CHIP, 8 + rnd() * 34), 0.94);
     g.fill();
     g.strokeStyle = 'rgba(196,186,170,0.30)'; g.lineWidth = 0.8; g.stroke();
     rg.fillStyle = 'rgba(190,190,190,0.85)'; rg.beginPath(); rg.arc(cx, cy, r, 0, Math.PI * 2); rg.fill();
@@ -1304,9 +1536,9 @@ const crateSkins = [
 ];
 
 const MAT = {
-  floor:  new THREE.MeshStandardMaterial({ map: floorTex, roughnessMap: floorRough, color: 0x46515e, roughness: 0.45, metalness: 0.5, envMapIntensity: 0.6 }),
+  floor:  new THREE.MeshStandardMaterial({ map: floorTex, roughnessMap: floorRough, color: 0x737b83, roughness: 0.60, metalness: 0.20, envMapIntensity: 0.60 }),
   grid:   new THREE.MeshStandardMaterial({ color: 0x2a1a4d, roughness: 1 }),
-  wall:   new THREE.MeshStandardMaterial({ map: wallTex, color: 0xd9dde2, roughness: 0.9, metalness: 0.05, envMapIntensity: 0.3 }),
+  wall:   new THREE.MeshStandardMaterial({ map: wallTex, normalMap: wallNormal, normalScale: new THREE.Vector2(0.5, 0.5), color: 0xd9dde2, roughness: 0.9, metalness: 0.05, envMapIntensity: 0.3 }),
   crateA: containerMaterial(crateSkins[0], { metalness: 0.3, env: 0.5, normalScale: 0.8 }),
   crateB: containerMaterial(crateSkins[1], { metalness: 0.3, env: 0.5, normalScale: 0.8 }),
   crateC: containerMaterial(crateSkins[2], { metalness: 0.34, env: 0.6, normalScale: 0.8 }),
@@ -1491,7 +1723,8 @@ const containerMats = [
 const boxGeo = new THREE.BoxGeometry(1, 1, 1);
 const cylGeo = new THREE.CylinderGeometry(1, 1, 1, 10);
 const detailMat = new THREE.MeshStandardMaterial({
-  map: metalTex, color: 0x8a8177, roughness: 0.74, metalness: 0.5, envMapIntensity: 0.55,
+  map: metalTex, color: 0x6a665e, roughness: 0.64, metalness: 0.55,
+  bumpMap: metalTex, bumpScale: 0.004, envMapIntensity: 0.8,
 });
 const detailRust = new THREE.MeshStandardMaterial({
   color: 0x6b4a34, roughness: 0.92, metalness: 0.15, envMapIntensity: 0.35,
@@ -1568,6 +1801,21 @@ function container(x, y, z, w, h, d, matIdx, rotY = 0) {
     addDetail('handle', cylGeo, detailMat, x, baseY, z, rotY, dx + 0.115, h * 0.6, zz, 0.032, 0.36, 0.032, 0, Math.PI / 2);
     addDetail('handle', boxGeo, detailMat, x, baseY, z, rotY, dx + 0.115, h * 0.6 - 0.1, zz + 0.18, 0.03, 0.2, 0.03);
   }
+
+  // 另一端（本地 -X）同样有双门扇与锁杆：靠近镜头时两端都能看到门具
+  const dx2 = -w / 2 - 0.015;
+  for (const sz of [-1, 1]) {
+    addDetail('door', boxGeo, detailMat, x, baseY, z, rotY,
+      dx2, h / 2, sz * d / 4, 0.06, h - 0.46, d / 2 - 0.16);
+  }
+  addDetail('door', boxGeo, detailMat, x, baseY, z, rotY, dx2 - 0.02, h / 2, 0, 0.05, h - 0.5, 0.035);
+  for (const zz of [-d / 2 + 0.18, -d / 4 + 0.1, d / 4 - 0.1, d / 2 - 0.18]) {
+    addDetail('lock', cylGeo, detailMat, x, baseY, z, rotY, dx2 - 0.075, h / 2, zz, 0.027, h - 0.56, 0.027);
+  }
+  for (const zz of [-d / 4, d / 4]) {
+    addDetail('handle', cylGeo, detailMat, x, baseY, z, rotY, dx2 - 0.115, h * 0.6, zz, 0.032, 0.36, 0.032, 0, Math.PI / 2);
+    addDetail('handle', boxGeo, detailMat, x, baseY, z, rotY, dx2 - 0.115, h * 0.6 - 0.1, zz + 0.18, 0.03, 0.2, 0.03);
+  }
 }
 
 function flushContainerDetails() {
@@ -1598,6 +1846,52 @@ for (let i = -3; i <= 3; i++) {
 flushContainerDetails();
 // 集装箱外壳都是静态墙体：按材质合并（49 个 mesh -> 6 个）
 mergeStaticMeshes(containerWallMeshes, 'container-wall');
+
+/* 集装箱/立柱落地的接触阴影：贴地渐变条，补足实时阴影缺失的缝隙暗部 */
+const aoTex = canvasTexture(128, (g, s) => {
+  const grd = g.createLinearGradient(0, 0, 0, s);
+  grd.addColorStop(0, 'rgba(0,0,0,0.62)');
+  grd.addColorStop(0.45, 'rgba(0,0,0,0.28)');
+  grd.addColorStop(1, 'rgba(0,0,0,0)');
+  g.fillStyle = grd; g.fillRect(0, 0, s, s);
+});
+aoTex.wrapS = aoTex.wrapT = THREE.ClampToEdgeWrapping;
+function contactStrip(x, z, w, d, rot = 0, opacity = 0.8) {
+  const m = new THREE.Mesh(
+    new THREE.PlaneGeometry(w, d),
+    new THREE.MeshBasicMaterial({ map: aoTex, transparent: true, opacity, depthWrite: false, color: 0x000000 })
+  );
+  m.rotation.x = -Math.PI / 2;
+  m.rotation.z = rot;
+  m.position.set(x, 0.035, z);
+  m.renderOrder = 2;
+  scene.add(m);
+  return m;
+}
+// 四周集装箱底部（贴墙 1.6m 的软阴影带）
+contactStrip(0, -A - 1.2, A * 2 + 8, 1.9, 0, 0.85);
+contactStrip(0, A + 1.2, A * 2 + 8, 1.9, Math.PI, 0.85);
+contactStrip(-A - 1.2, 0, A * 2 + 8, 1.9, Math.PI / 2, 0.85);
+contactStrip(A + 1.2, 0, A * 2 + 8, 1.9, -Math.PI / 2, 0.85);
+// 龙门吊四条腿的落地暗斑
+const aoRadialTex = canvasTexture(128, (g, s) => {
+  const grd = g.createRadialGradient(s / 2, s / 2, 0, s / 2, s / 2, s / 2);
+  grd.addColorStop(0, 'rgba(0,0,0,0.75)');
+  grd.addColorStop(0.5, 'rgba(0,0,0,0.38)');
+  grd.addColorStop(1, 'rgba(0,0,0,0)');
+  g.fillStyle = grd; g.fillRect(0, 0, s, s);
+});
+aoRadialTex.wrapS = aoRadialTex.wrapT = THREE.ClampToEdgeWrapping;
+for (const lx of [-9, 9]) for (const lz of [-21, -29]) {
+  const m = new THREE.Mesh(
+    new THREE.PlaneGeometry(2.3, 2.3),
+    new THREE.MeshBasicMaterial({ map: aoRadialTex, transparent: true, opacity: 0.75, depthWrite: false, color: 0x000000 })
+  );
+  m.rotation.x = -Math.PI / 2;
+  m.position.set(lx, 0.036, lz);
+  m.renderOrder = 2;
+  scene.add(m);
+}
 // 围挡碰撞（看不见的墙）
 colliders.push(
   { minX: -A - 5, maxX: A + 5, minY: 0, maxY: 8, minZ: -A - 4.5, maxZ: -A - 1.5 },
@@ -2023,20 +2317,20 @@ const TEX_SLEEVE = makeFabricTexture('sleeve');
 
 /* ---------- 材质 ---------- */
 const MAT_GLOVE = new THREE.MeshStandardMaterial({
-  color: 0x2b2e33, roughness: 0.94, metalness: 0.03,
+  color: 0x141619, roughness: 0.96, metalness: 0.02,
   bumpMap: TEX_GLOVE, bumpScale: 0.0016, roughnessMap: TEX_GLOVE, envMapIntensity: 0.5,
 });
 const MAT_GLOVE_DARK = new THREE.MeshStandardMaterial({
-  color: 0x1f2125, roughness: 0.98, metalness: 0.02,
+  color: 0x0f1113, roughness: 0.98, metalness: 0.02,
   bumpMap: TEX_GLOVE, bumpScale: 0.0022, envMapIntensity: 0.4,
 });
 const MAT_GLOVE_PAD = new THREE.MeshStandardMaterial({
-  color: 0x383b41, roughness: 0.86, metalness: 0.05,
+  color: 0x1e2125, roughness: 0.9, metalness: 0.05,
   bumpMap: TEX_GLOVE, bumpScale: 0.0012, envMapIntensity: 0.7,
 });
 const MAT_STITCH = new THREE.MeshStandardMaterial({ color: 0x8d9096, roughness: 0.72, metalness: 0.06 });
 const MAT_SLEEVE = new THREE.MeshStandardMaterial({
-  color: 0x423e2d, roughness: 0.97, metalness: 0.0,
+  color: 0x373326, roughness: 0.97, metalness: 0.0,
   bumpMap: TEX_SLEEVE, bumpScale: 0.003, roughnessMap: TEX_SLEEVE, envMapIntensity: 0.35,
 });
 const MAT_SLEEVE2 = new THREE.MeshStandardMaterial({
@@ -2046,10 +2340,10 @@ const MAT_SLEEVE2 = new THREE.MeshStandardMaterial({
 const MAT_CUFF = new THREE.MeshStandardMaterial({ color: 0x2a2c2e, roughness: 0.88, metalness: 0.05 });
 const MAT_STRAP = new THREE.MeshStandardMaterial({ color: 0x1b1d20, roughness: 0.7, metalness: 0.18 });
 
-const MAT_STEEL = new THREE.MeshStandardMaterial({ color: 0x3c4148, roughness: 0.46, metalness: 0.55, envMapIntensity: 1.0, bumpMap: TEX_GLOVE, bumpScale: 0.0009 });
-const MAT_STEEL_DK = new THREE.MeshStandardMaterial({ color: 0x30343a, roughness: 0.50, metalness: 0.55, envMapIntensity: 0.9, bumpMap: TEX_GLOVE, bumpScale: 0.0009 });
-const MAT_POLY = new THREE.MeshStandardMaterial({ color: 0x2c2f34, roughness: 0.68, metalness: 0.08 });
-const MAT_POLY2 = new THREE.MeshStandardMaterial({ color: 0x1e2024, roughness: 0.86, metalness: 0.04 });
+const MAT_STEEL = new THREE.MeshStandardMaterial({ color: 0x1d1f22, roughness: 0.56, metalness: 0.44, envMapIntensity: 0.30, bumpMap: TEX_GLOVE, bumpScale: 0.0011 });
+const MAT_STEEL_DK = new THREE.MeshStandardMaterial({ color: 0x1b1d20, roughness: 0.58, metalness: 0.44, envMapIntensity: 0.35, bumpMap: TEX_GLOVE, bumpScale: 0.0011 });
+const MAT_POLY = new THREE.MeshStandardMaterial({ color: 0x1e2125, roughness: 0.82, metalness: 0.05, bumpMap: TEX_GLOVE, bumpScale: 0.0013 });
+const MAT_POLY2 = new THREE.MeshStandardMaterial({ color: 0x15171a, roughness: 0.9, metalness: 0.04, bumpMap: TEX_GLOVE, bumpScale: 0.0015 });
 const MAT_FDE = new THREE.MeshStandardMaterial({ color: 0x4f4636, roughness: 0.92, metalness: 0.03, bumpMap: TEX_GLOVE, bumpScale: 0.0014 });
 const MAT_OD = new THREE.MeshStandardMaterial({ color: 0x4b5340, roughness: 0.9, metalness: 0.03 });
 const MAT_BRASS = new THREE.MeshStandardMaterial({ color: 0xb99048, roughness: 0.35, metalness: 0.85 });
@@ -2605,7 +2899,7 @@ function buildRifle() {
 
   return {
     id: 'rifle', group: G, muzzle, sight: new THREE.Vector3(0, 0.092, -0.240),
-    magGroup, hands, hip: { pos: [0.100, -0.144, -0.255], rot: [0.140, 0.100, -0.030], adsZ: -0.175 },
+    magGroup, hands, hip: { pos: [0.160, -0.210, -0.330], rot: [0.160, 0.110, -0.030], adsZ: -0.175 },
     eject: new THREE.Vector3(-0.032, 0.020, -0.200),
     recoil: 1.0,
   };
@@ -2705,7 +2999,7 @@ function buildPistol() {
   return {
     id: 'pistol', group: G, muzzle, sight: new THREE.Vector3(0, 0.043, -0.150),
     magGroup: null, hands,
-    hip: { pos: [0.092, -0.080, -0.260], rot: [0.075, 0.180, -0.045], adsZ: -0.430 },
+    hip: { pos: [0.150, -0.150, -0.360], rot: [0.090, 0.180, -0.045], adsZ: -0.430 },
     eject: new THREE.Vector3(0.030, 0.024, -0.086),
     recoil: 1.5,
   };
@@ -2811,7 +3105,7 @@ function buildShotgun() {
   return {
     id: 'shotgun', group: G, muzzle, sight: new THREE.Vector3(0, 0.040, -0.560),
     magGroup: null, hands,
-    hip: { pos: [0.108, -0.146, -0.215], rot: [0.140, 0.085, -0.030], adsZ: -0.255 },
+    hip: { pos: [0.170, -0.210, -0.310], rot: [0.160, 0.095, -0.030], adsZ: -0.255 },
     eject: new THREE.Vector3(0.040, 0.010, -0.190),
     recoil: 2.0,
   };
@@ -5652,6 +5946,7 @@ window.addEventListener('resize', () => {
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, PERF.dprCap));
   composer.setSize(window.innerWidth, window.innerHeight);
   bloom.resolution.set(window.innerWidth, window.innerHeight);
+  renderer.getDrawingBufferSize(gradePass.uniforms.uRes.value);
   syncOrientation();
 });
 
@@ -5684,7 +5979,7 @@ const air = createAtmosphere({
 const dist = createDistance({
   THREE, scene,
   sunDir: sun.position.clone().normalize(),
-  fogColor: 0xd3bda7,
+  fogColor: 0x9ba09e,
 });
 
 const clock = new THREE.Clock();
@@ -5756,11 +6051,11 @@ function animate() {
   if (flash > 0) {
     flash -= dt;
     const k = Math.max(0, flash / 0.13);
-    sun.intensity = 3.0 + k * 4.0;
-    hemi.intensity = 0.62 + k * 0.9;
+    sun.intensity = 4.0 + k * 4.0;
+    hemi.intensity = 0.86 + k * 0.9;
   } else {
-    sun.intensity += (3.0 - sun.intensity) * Math.min(1, dt * 6);
-    hemi.intensity += (0.62 - hemi.intensity) * Math.min(1, dt * 6);
+    sun.intensity += (4.0 - sun.intensity) * Math.min(1, dt * 6);
+    hemi.intensity += (0.86 - hemi.intensity) * Math.min(1, dt * 6);
   }
 
   gradePass.uniforms.time.value = performance.now() * 0.001;
