@@ -727,6 +727,7 @@ export function createWetGround({
   puddles = true,
   base = true,
   reflectionResolution = 1536,
+  reflectionMsaa = 0,
 } = {}) {
   if (!THREE) throw new Error('createWetGround: THREE is required');
   if (!scene) throw new Error('createWetGround: scene is required');
@@ -814,7 +815,7 @@ export function createWetGround({
     textureWidth: reflectionResolution,
     textureHeight: reflectionResolution,
     color: 0xa89a86,
-    multisample: 0,
+    multisample: reflectionMsaa,
     shader,
   });
 

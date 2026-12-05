@@ -29,7 +29,7 @@
 
   .crosshair{
     position:absolute;left:50%;top:50%;width:26px;height:26px;transform:translate(-50%,-50%);
-    transition:transform .08s ease, filter .08s ease;
+    transition:transform .08s ease, filter .08s ease, opacity .12s ease;
   }
   .crosshair i{position:absolute;background:#fff;box-shadow:0 0 6px rgba(34,230,255,.9);border-radius:1px}
   .crosshair i:nth-child(1){left:50%;top:0;width:2px;height:8px;transform:translateX(-50%)}
@@ -619,6 +619,7 @@ import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { FXAAShader } from 'three/addons/shaders/FXAAShader.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
@@ -738,16 +739,46 @@ const MOBILE = IS_TOUCH;
 document.body.classList.toggle('mobile', MOBILE);
 
 const PERF = MOBILE
-  ? { dprCap: 1.5, rain: 300, reflection: 768, bloomStrength: 0.26, bloomRadius: 0.46, dust: 240 }
-  : { dprCap: 1.75, rain: 650, reflection: 1536, bloomStrength: 0.36, bloomRadius: 0.52, dust: 520 };
+  ? { rain: 300, reflection: 768, bloomStrength: 0.26, bloomRadius: 0.46, dust: 240 }
+  : { rain: 650, reflection: 1536, bloomStrength: 0.36, bloomRadius: 0.52, dust: 520 };
+
+/* ---------- 画质档：先定档，再据此决定 DPR / MSAA / 颗粒 ----------
+   high   : 桌面最多 2x DPR + 4x MSAA；手机 2x DPR + 2x MSAA（动态降档兜底）
+   medium : 1.5x DPR + FXAA（无 MSAA），用于 fps < 45 持续 3s 的自动降档
+   屏幕像素预算防止 5K/4K 屏把帧率拖死。 */
+const QUALITY_TIERS = {
+  high:   { label: 'high',   dprMax: 2.0, dprFloor: MOBILE ? 1.0 : 1.25, msaa: MOBILE ? 2 : 4, grain: 0.006, bloomScale: 1.00 },
+  medium: { label: 'medium', dprMax: 1.5, dprFloor: 1.0,                 msaa: 0,               grain: 0.004, bloomScale: 0.85 },
+};
+const QUALITY = {
+  tier: 'high', auto: true, reason: 'boot',
+  lowFpsTime: 0, warmup: 0, switches: [],
+};
+function qualityDpr(tier) {
+  const t = QUALITY_TIERS[tier] || QUALITY_TIERS.high;
+  const w = Math.max(1, window.innerWidth), h = Math.max(1, window.innerHeight);
+  // 1x 显示器上做 1.25x 超采样（浏览器降采样 = 廉价 SSAA），高分屏直接吃满 DPR
+  let dpr = Math.max(t.dprFloor || 1, Math.min(window.devicePixelRatio || 1, t.dprMax));
+  const budget = MOBILE ? 2.8e6 : 8.4e6;   // 手机 ~1440p 级，桌面 ~4K 级
+  if (w * h * dpr * dpr > budget) dpr = Math.sqrt(budget / (w * h));
+  return Math.max(1, Math.min(dpr, t.dprMax));
+}
 
 /* =========================================================
    2. 场景 / 相机 / 渲染器
    ========================================================= */
 const canvas = $('scene');
-const renderer = new THREE.WebGLRenderer({ canvas, antialias: !MOBILE, powerPreference: 'high-performance' });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, PERF.dprCap));
+// 画布本身只接收最后一次全屏 pass；抗锯齿必须发生在前面的 composer RT 上，
+// 所以这里关掉 MSAA 默认帧缓冲（省显存），改为给 composer 的 RT 开 samples。
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance' });
+renderer.setPixelRatio(qualityDpr('high'));
 renderer.setSize(window.innerWidth, window.innerHeight);
+const MAX_MSAA = (() => {
+  try {
+    const gl = renderer.getContext();
+    return (gl && gl.getParameter(gl.MAX_SAMPLES)) || 0;
+  } catch (e) { return 0; }
+})();
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = MOBILE ? THREE.PCFShadowMap : THREE.PCFSoftShadowMap;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -766,7 +797,11 @@ scene.background = new THREE.Color(0xd8b795);
 const camera = new THREE.PerspectiveCamera(76, window.innerWidth / window.innerHeight, 0.08, 620);
 camera.rotation.order = 'YXZ';
 
-const composer = new EffectComposer(renderer);
+const composer = new EffectComposer(renderer, new THREE.WebGLRenderTarget(
+  Math.max(1, Math.round(window.innerWidth * renderer.getPixelRatio())),
+  Math.max(1, Math.round(window.innerHeight * renderer.getPixelRatio())),
+  { type: THREE.HalfFloatType, samples: Math.min(QUALITY_TIERS.high.msaa, MAX_MSAA) }
+));
 composer.addPass(new RenderPass(scene, camera));
 const bloom = new UnrealBloomPass(new THREE.Vector2(window.innerWidth / 2, window.innerHeight / 2), PERF.bloomStrength, PERF.bloomRadius, 1.65);
 composer.addPass(bloom);
@@ -871,11 +906,13 @@ const gradePass = new ShaderPass({
       float dcorner = length(d) * 1.41421356;
       col *= 1.0 - uVignette * smoothstep(0.30, 1.02, dcorner);
 
-      // Fine per-pixel sensor grain, stronger in mids than clipped areas.
-      vec2 gp = floor(uv * uRes);
+      // Sensor grain on a fixed 2-physical-pixel cell grid (gl_FragCoord is in
+      // drawing-buffer pixels). Never sub-pixel, so it cannot turn into
+      // per-pixel sparkle on a 3x phone screen; identical look at any DPR.
+      vec2 gp = floor(gl_FragCoord.xy * 0.5);
       float n = hash12(gp + vec2(fract(time) * 137.0, fract(time) * 71.0));
       float grainMask = 0.45 + 0.55 * (1.0 - smoothstep(0.55, 1.0, luma));
-      col += (n - 0.5) * uGrain * grainMask * 2.0;
+      col += (n - 0.5) * uGrain * grainMask;
 
       gl_FragColor = vec4(max(col, 0.0), 1.0);
     }`,
@@ -889,6 +926,72 @@ gradePass.uniforms.uFlareStrength = flareU.uFlareStrength;
 gradePass.uniforms.uStreak = flareU.uStreak;
 renderer.getDrawingBufferSize(gradePass.uniforms.uRes.value);
 
+// Final FXAA (only in the medium tier, where MSAA is off). Runs on the graded
+// display-space image, so it smooths geometry silhouettes without touching HDR.
+const fxaaPass = new ShaderPass(FXAAShader);
+fxaaPass.enabled = false;
+composer.addPass(fxaaPass);
+function syncFXAAResolution() {
+  const s = renderer.getDrawingBufferSize(new THREE.Vector2());
+  fxaaPass.material.uniforms.resolution.value.set(1 / Math.max(1, s.x), 1 / Math.max(1, s.y));
+}
+syncFXAAResolution();
+
+/* =========================================================
+   2.5 画质档应用（DPR / MSAA / FXAA / 颗粒 / 泛光）
+   ========================================================= */
+let _qualityCache = null;
+function qualityInfo() {
+  if (_qualityCache) return _qualityCache;
+  const size = renderer.getDrawingBufferSize(new THREE.Vector2());
+  _qualityCache = {
+    tier: QUALITY.tier,
+    auto: QUALITY.auto,
+    reason: QUALITY.reason,
+    dpr: +renderer.getPixelRatio().toFixed(2),
+    css: [window.innerWidth, window.innerHeight],
+    buffer: [size.x, size.y],
+    effPxPerCss: +(size.x / Math.max(1, window.innerWidth)).toFixed(2),
+    msaa: composer.renderTarget1.samples,
+    maxSamples: MAX_MSAA,
+    fxaa: !!fxaaPass.enabled,
+    grain: gradePass.uniforms.uGrain.value,
+    bloom: +bloom.strength.toFixed(3),
+    switches: QUALITY.switches.slice(-5),
+  };
+  return _qualityCache;
+}
+function applyQuality(tier, reason = 'manual') {
+  const t = QUALITY_TIERS[tier] || QUALITY_TIERS.high;
+  QUALITY.tier = t.label;
+  QUALITY.reason = reason;
+  const dpr = qualityDpr(t.label);
+  renderer.setPixelRatio(dpr);
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  composer.setPixelRatio(dpr);
+  composer.setSize(window.innerWidth, window.innerHeight);
+  const samples = Math.min(t.msaa, MAX_MSAA);
+  for (const rt of [composer.renderTarget1, composer.renderTarget2]) {
+    if (rt.samples !== samples) {
+      rt.samples = samples;
+      rt.dispose();   // force WebGLTextures to rebuild the multisampled FBO
+    }
+  }
+  bloom.strength = PERF.bloomStrength * t.bloomScale;
+  gradePass.uniforms.uGrain.value = t.grain;
+  // 没有 MSAA（medium 档 / 老 GPU）时用 FXAA 兜底
+  fxaaPass.enabled = samples === 0;
+  renderer.getDrawingBufferSize(gradePass.uniforms.uRes.value);
+  syncFXAAResolution();
+  QUALITY.switches.push({
+    tier: t.label, reason, dpr: +dpr.toFixed(2), msaa: samples,
+    at: +(performance.now() / 1000).toFixed(1),
+  });
+  _qualityCache = null;
+  return qualityInfo();
+}
+applyQuality('high', 'boot');
+
 /* =========================================================
    3. 灯光 · 材质 · 场景搭建
    ========================================================= */
@@ -900,7 +1003,7 @@ scene.add(hemi);
 const sun = new THREE.DirectionalLight(0xffc089, 4.0);
 sun.position.set(-38, 13.0, -32);
 sun.castShadow = true;
-sun.shadow.mapSize.set(1024, 1024);
+sun.shadow.mapSize.set(MOBILE ? 1024 : 2048, MOBILE ? 1024 : 2048);
 sun.shadow.camera.left = -30;
 sun.shadow.camera.right = 30;
 sun.shadow.camera.top = 30;
@@ -1629,12 +1732,17 @@ const craneColliders = harborProps.colliders
 /* 太阳/空气感由 atmosphere.js 接管（天空穹顶、体积光、尘埃、远山、眩光） */
 
 /* 湿地面（模块） */
-const wet = createWetGround({ THREE, scene, size: CFG.arena * 2 + 12, base: false, reflectionResolution: PERF.reflection });
+const wet = createWetGround({
+  THREE, scene, size: CFG.arena * 2 + 12, base: false,
+  reflectionResolution: PERF.reflection,
+  reflectionMsaa: MOBILE ? 0 : 2,   // 反射 RT 也开 2x MSAA，削弱地面倒影的锯齿
+});
 scene.add(wet.mesh);
 window.__wet = wet;
 const PERF_INFO = {
   mobile: MOBILE,
-  dprCap: PERF.dprCap,
+  qualityTiers: { high: QUALITY_TIERS.high.dprMax, medium: QUALITY_TIERS.medium.dprMax },
+  msaa: composer.renderTarget1.samples,
   rain: RAIN_COUNT,
   reflection: PERF.reflection,
   bloom: PERF.bloomStrength,
@@ -2317,28 +2425,30 @@ const TEX_SLEEVE = makeFabricTexture('sleeve');
 
 /* ---------- 材质 ---------- */
 const MAT_GLOVE = new THREE.MeshStandardMaterial({
-  color: 0x141619, roughness: 0.96, metalness: 0.02,
-  bumpMap: TEX_GLOVE, bumpScale: 0.0016, roughnessMap: TEX_GLOVE, envMapIntensity: 0.5,
+  color: 0x2b2823, roughness: 0.88, metalness: 0.03,
+  bumpMap: TEX_GLOVE, bumpScale: 0.0016, roughnessMap: TEX_GLOVE, envMapIntensity: 0.75,
+  emissive: 0x121110, emissiveIntensity: 1.0,
 });
 const MAT_GLOVE_DARK = new THREE.MeshStandardMaterial({
-  color: 0x0f1113, roughness: 0.98, metalness: 0.02,
-  bumpMap: TEX_GLOVE, bumpScale: 0.0022, envMapIntensity: 0.4,
+  color: 0x1a1917, roughness: 0.94, metalness: 0.03,
+  bumpMap: TEX_GLOVE, bumpScale: 0.0022, envMapIntensity: 0.55,
 });
 const MAT_GLOVE_PAD = new THREE.MeshStandardMaterial({
-  color: 0x1e2125, roughness: 0.9, metalness: 0.05,
-  bumpMap: TEX_GLOVE, bumpScale: 0.0012, envMapIntensity: 0.7,
+  color: 0x5a5142, roughness: 0.82, metalness: 0.05,
+  bumpMap: TEX_GLOVE, bumpScale: 0.0012, envMapIntensity: 0.9,
+  emissive: 0x1a1814, emissiveIntensity: 1.0,
 });
-const MAT_STITCH = new THREE.MeshStandardMaterial({ color: 0x8d9096, roughness: 0.72, metalness: 0.06 });
+const MAT_STITCH = new THREE.MeshStandardMaterial({ color: 0x9a8a6a, roughness: 0.72, metalness: 0.06 });
 const MAT_SLEEVE = new THREE.MeshStandardMaterial({
-  color: 0x373326, roughness: 0.97, metalness: 0.0,
-  bumpMap: TEX_SLEEVE, bumpScale: 0.003, roughnessMap: TEX_SLEEVE, envMapIntensity: 0.35,
+  color: 0x4a4433, roughness: 0.95, metalness: 0.0,
+  bumpMap: TEX_SLEEVE, bumpScale: 0.003, roughnessMap: TEX_SLEEVE, envMapIntensity: 0.5,
 });
 const MAT_SLEEVE2 = new THREE.MeshStandardMaterial({
-  color: 0x4a4738, roughness: 0.98, metalness: 0.0,
-  bumpMap: TEX_SLEEVE, bumpScale: 0.003, envMapIntensity: 0.3,
+  color: 0x5a5540, roughness: 0.97, metalness: 0.0,
+  bumpMap: TEX_SLEEVE, bumpScale: 0.003, envMapIntensity: 0.4,
 });
-const MAT_CUFF = new THREE.MeshStandardMaterial({ color: 0x2a2c2e, roughness: 0.88, metalness: 0.05 });
-const MAT_STRAP = new THREE.MeshStandardMaterial({ color: 0x1b1d20, roughness: 0.7, metalness: 0.18 });
+const MAT_CUFF = new THREE.MeshStandardMaterial({ color: 0x202225, roughness: 0.86, metalness: 0.06 });
+const MAT_STRAP = new THREE.MeshStandardMaterial({ color: 0x17191c, roughness: 0.7, metalness: 0.18 });
 
 const MAT_STEEL = new THREE.MeshStandardMaterial({ color: 0x1d1f22, roughness: 0.56, metalness: 0.44, envMapIntensity: 0.30, bumpMap: TEX_GLOVE, bumpScale: 0.0011 });
 const MAT_STEEL_DK = new THREE.MeshStandardMaterial({ color: 0x1b1d20, roughness: 0.58, metalness: 0.44, envMapIntensity: 0.35, bumpMap: TEX_GLOVE, bumpScale: 0.0011 });
@@ -2411,230 +2521,264 @@ function ball(r, mat, x, y, z, sx = 1, sy = 1, sz = 1) {
   return m;
 }
 
-/* ---------- 弯曲的手指（绕一根轴环绕） ---------- */
-function curledFinger(parent, C, axis, u, v, R, angles, along, r, mat, jointMat) {
-  const pts = [];
-  for (let i = 0; i < angles.length; i++) {
-    const rr = R * (1 - i * 0.055);
-    pts.push(new THREE.Vector3()
-      .copy(C).addScaledVector(axis, along)
-      .addScaledVector(u, Math.cos(angles[i]) * rr)
-      .addScaledVector(v, Math.sin(angles[i]) * rr));
-  }
-  for (let i = 0; i < pts.length - 1; i++) {
-    parent.add(boneMesh(pts[i], pts[i + 1], r * (1 - i * 0.07), mat));
-  }
-  for (let i = 1; i < pts.length - 1; i++) {
-    const k = ball(r * 0.98, jointMat || mat, pts[i].x, pts[i].y, pts[i].z, 1, 1, 1);
-    parent.add(k);
-  }
-  // 指尖
-  const tip = ball(r * 0.9, mat, pts[pts.length - 1].x, pts[pts.length - 1].y, pts[pts.length - 1].z);
-  parent.add(tip);
-  return pts;
+/* ---------- 视模型手部（锥形指节 + 掌块 + 袖口） ----------
+   坐标：枪械 local 空间，+x 右 / +y 上 / -z 枪口方向。
+   手指 = 锥形圆柱 + 球形关节，避免"木板 / 珠串"观感。 */
+const _hUp = new THREE.Vector3(0, 1, 0);
+
+function limb(a, b, r0, r1, mat, seg = 10) {
+  const g = new THREE.Group();
+  const d = b.clone().sub(a);
+  const len = Math.max(0.0006, d.length());
+  const cyl = new THREE.Mesh(new THREE.CylinderGeometry(r1, r0, len, seg, 1, true), mat);
+  cyl.position.copy(a).lerp(b, 0.5);
+  cyl.quaternion.setFromUnitVectors(_hUp, d.normalize());
+  g.add(cyl);
+  g.add(ball(r0, mat, a.x, a.y, a.z));
+  return g;
 }
 
-/* ---------- 袖口 + 小臂 ---------- */
+/* 手指：pts 为 5 个关节点（指根 → 指尖），半径线性收细 */
+function buildFinger(H, pts, r0, mat) {
+  const rr = [r0, r0 * 0.93, r0 * 0.85, r0 * 0.76, r0 * 0.62];
+  for (let i = 0; i < pts.length - 1; i++) {
+    H.add(limb(pts[i], pts[i + 1], rr[i], rr[i + 1], mat));
+    // 关节处加一小块深色护垫，强调分节
+    if (i > 0 && i < 3) {
+      const j = ball(rr[i] * 0.94, MAT_GLOVE_DARK, pts[i].x, pts[i].y, pts[i].z, 1.06, 0.94, 1.06);
+      H.add(j);
+    }
+  }
+  const t = pts[pts.length - 1];
+  H.add(ball(rr[4], mat, t.x, t.y, t.z));
+  // 指尖触屏护垫（略亮）
+  H.add(ball(rr[4] * 0.72, MAT_GLOVE_PAD, t.x, t.y, t.z, 1.0, 0.9, 1.05));
+}
+
+/* 袖口 + 小臂：从手腕沿 dir 伸出，臂上带腕带 / 布褶 */
 function makeSleeve(wrist, dir, len, r0, r1) {
   const g = new THREE.Group();
   const d = dir.clone().normalize();
   const end = wrist.clone().addScaledVector(d, len);
-  // 袖口（深色，略粗）
-  const cuffA = wrist.clone().addScaledVector(d, -0.012);
-  const cuffB = wrist.clone().addScaledVector(d, 0.042);
-  g.add(tubeBetween(cuffA, cuffB, r0 * 1.06, r0 * 1.02, MAT_CUFF, 16));
-  // 腕带
-  const strapB = wrist.clone().addScaledVector(d, 0.012);
-  const strap = new THREE.Mesh(new THREE.TorusGeometry(r0 * 1.07, r0 * 0.12, 6, 18), MAT_STRAP);
-  strap.position.copy(strapB);
+  // 手套腕口（深色收口）
+  g.add(tubeBetween(
+    wrist.clone().addScaledVector(d, -0.012),
+    wrist.clone().addScaledVector(d, 0.032),
+    r0 * 1.06, r0 * 1.0, MAT_CUFF, 14
+  ));
+  // 束带
+  const strap = new THREE.Mesh(new THREE.TorusGeometry(r0 * 1.04, r0 * 0.095, 6, 16), MAT_STRAP);
+  strap.position.copy(wrist).addScaledVector(d, 0.006);
   strap.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), d);
   g.add(strap);
-  // 腕带扣（贴在腕带正面）
-  const buckle = VM(r0 * 0.34, r0 * 0.36, 0.008, 0.002, MAT_STEEL);
+  // 束带扣
+  const buckle = VM(r0 * 0.30, r0 * 0.34, 0.006, 0.002, MAT_STEEL);
   const up = new THREE.Vector3(0, 1, 0).applyQuaternion(strap.quaternion);
-  const right = new THREE.Vector3(1, 0, 0).applyQuaternion(strap.quaternion);
-  buckle.position.copy(strapB)
-    .addScaledVector(up, -r0 * 1.0)
-    .addScaledVector(right, 0);
+  buckle.position.copy(strap.position).addScaledVector(up, -r0 * 0.98);
   buckle.quaternion.copy(strap.quaternion);
   buckle.rotateX(Math.PI / 2);
   g.add(buckle);
-  // 袖子
-  g.add(tubeBetween(cuffB, end, r1 * 1.0, r1 * 1.28, MAT_SLEEVE, 16));
-  // 布褶
+  // 袖子（越往画面外越粗）
+  g.add(tubeBetween(
+    wrist.clone().addScaledVector(d, 0.030),
+    end, r1 * 0.96, r1 * 1.22, MAT_SLEEVE, 14
+  ));
+  // 布料褶环
   for (let i = 1; i <= 3; i++) {
-    const f = 0.18 + i * 0.24;
-    const p = wrist.clone().addScaledVector(d, 0.042 + (len - 0.042) * f);
-    const ring = new THREE.Mesh(new THREE.TorusGeometry(r1 * (1.0 + f * 0.26) + 0.0016, 0.0038, 5, 16), MAT_SLEEVE2);
+    const f = 0.16 + i * 0.26;
+    const p = wrist.clone().addScaledVector(d, 0.030 + (len - 0.030) * f);
+    const ring = new THREE.Mesh(
+      new THREE.TorusGeometry(r1 * (0.98 + f * 0.30), 0.0036, 5, 14), MAT_SLEEVE2
+    );
     ring.position.copy(p);
     ring.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), d);
-    ring.rotation.z = (i % 2 ? 0.12 : -0.1);
+    ring.rotation.z = i % 2 ? 0.14 : -0.12;
     g.add(ring);
   }
   return g;
 }
 
-/* ---------- 左手（托护木，虎口朝前，手背朝镜头） ---------- */
+/* 左手：掌贴护木左侧，四指越顶部导轨扣到右侧，拇指沿左缘前伸。 */
 function makeSupportHand(cfg = {}) {
   const H = new THREE.Group();
-  const sx = cfg.side ?? -1;
-  const C = new THREE.Vector3(sx * (cfg.cx || 0), cfg.cy ?? -0.004, cfg.cz ?? -0.55);
-  const R = cfg.R ?? 0.060;
-  const axis = new THREE.Vector3(0, 0, 1);
-  const u = new THREE.Vector3(sx, 0, 0);
-  const v = new THREE.Vector3(0, 1, 0);
-  const sc = cfg.scale ?? 1;
+  const C = new THREE.Vector3(cfg.cx || 0, cfg.cy ?? -0.004, cfg.cz ?? -0.45);
+  const R = cfg.R ?? 0.030;
+  const ax = C.x, ay = C.y, az = C.z;
+  const palmX = ax - (R + 0.013);
 
-  /* 四指：从左上方（指根）绕过护木顶部，指尖落在右侧。
-     角度 0 = 近侧水平，90° = 正上，180° = 远侧水平 */
-  const defs = [
-    { along: 0.048, a: [0.86, 1.44, 1.96, 2.36], r: 0.0112 },
-    { along: 0.015, a: [0.94, 1.54, 2.08, 2.50], r: 0.0118 },
-    { along: -0.018, a: [0.88, 1.46, 1.98, 2.38], r: 0.0108 },
-    { along: -0.050, a: [0.80, 1.36, 1.86, 2.22], r: 0.0096 },
-  ];
-  defs.forEach((d, i) => {
-    const rr = R * (1 - i * 0.012);
-    const pts = curledFinger(H, C, axis, u, v, rr, d.a, d.along, d.r, MAT_GLOVE, MAT_GLOVE_DARK);
-    // 指缝阴影（深色细条，强化分指）
-    if (i > 0) {
-      const prev = defs[i - 1];
-      const zMid = (d.along + prev.along) / 2;
-      for (let k = 0; k < 2; k++) {
-        const ang = (d.a[k] + d.a[k + 1]) / 2;
-        const rr = R * 0.92;
-        const gp = new THREE.Vector3()
-          .copy(C).addScaledVector(axis, zMid)
-          .addScaledVector(u, Math.cos(ang) * rr)
-          .addScaledVector(v, Math.sin(ang) * rr);
-        const g2 = ball(0.0032, MAT_GLOVE_DARK, gp.x, gp.y, gp.z, 1, 1, 4.6);
-        H.add(g2);
-      }
-    }
-    // 指根关节凸起
-    const kn = pts[0].clone().lerp(pts[1], 0.1);
-    H.add(ball(d.r * 1.05, MAT_GLOVE_PAD, kn.x, kn.y, kn.z, 1.1, 0.85, 1.0));
-  });
-
-  /* 掌部：所有部件相对护木中心 C 定位 */
-  const P = new THREE.Group();
-  P.position.copy(C);
-  H.add(P);
-
-  /* 手背：圆角方体（掌心朝护木，手背朝外） */
-  const palm = VM(0.048, 0.084, 0.070, 0.022, MAT_GLOVE);
-  palm.position.set(sx * 0.042, -0.006, 0.014);
-  palm.rotation.set(0.10, sx * 0.14, -sx * 0.36);
-  P.add(palm);
-  /* 大鱼际（拇指根肉厚） */
-  P.add(ball(0.026, MAT_GLOVE, sx * 0.040, -0.040, 0.048, 1.1, 1.0, 1.2));
-  /* 手背脊线 */
-  const ridge = VM(0.026, 0.056, 0.050, 0.010, MAT_GLOVE);
-  ridge.position.set(sx * 0.026, 0.010, 0.010);
-  ridge.rotation.set(0.08, sx * 0.1, -sx * 0.36);
-  P.add(ridge);
-  /* 掌根 → 手腕 */
-  const heel = ball(0.032, MAT_GLOVE, sx * 0.055, -0.042, 0.058, 1.05, 0.95, 1.1);
-  P.add(heel);
-  /* 手背加强片 */
-  const pad2 = VM(0.013, 0.050, 0.058, 0.006, MAT_GLOVE_PAD);
-  pad2.position.set(sx * 0.066, 0.004, 0.020);
-  pad2.rotation.set(0.05, sx * 0.12, -sx * 0.22);
-  P.add(pad2);
-  /* 手背缝线（横向两道） */
-  for (let i = 0; i < 2; i++) {
-    const seam = new THREE.Mesh(new THREE.CapsuleGeometry(0.0011, 0.056, 2, 5), MAT_STITCH);
-    seam.position.set(sx * 0.068, 0.020 - i * 0.042, 0.018);
-    seam.rotation.set(0, 0.06 * sx, Math.PI / 2 + sx * 0.12);
-    P.add(seam);
-  }
-  /* 指根关节排（knuckle ridge） */
+  /* 掌：圆润手背（镜头侧）+ 扁平面，避免气球感 */
+  const back = ball(0.037, MAT_GLOVE, palmX + 0.004, ay - 0.004, az + 0.006, 0.56, 1.12, 1.30);
+  back.rotation.set(0.02, 0, -0.12);
+  H.add(back);
+  const backPlate = VM(0.011, 0.062, 0.080, 0.008, MAT_GLOVE);
+  backPlate.position.set(palmX - 0.013, ay + 0.006, az + 0.004);
+  backPlate.rotation.set(0.02, 0, -0.14);
+  H.add(backPlate);
+  // 指根骨节（4 个）
   for (let i = 0; i < 4; i++) {
-    const kz = 0.040 - i * 0.030;
-    P.add(ball(0.0125, MAT_GLOVE_PAD, sx * 0.042, 0.042, kz, 1.15, 0.75, 1.0));
+    H.add(ball(0.0105, MAT_GLOVE_PAD,
+      palmX - 0.004, ay + 0.041 - i * 0.004, az + 0.036 - i * 0.024,
+      1.1, 0.9, 1.0));
   }
-  /* 手背护甲条：横跨指根，强化“这是手” */
-  const knuckleBar = VM(0.014, 0.020, 0.078, 0.008, MAT_GLOVE_PAD);
-  knuckleBar.position.set(sx * 0.046, 0.034, 0.004);
-  knuckleBar.rotation.set(0, 0, -sx * 0.42);
-  P.add(knuckleBar);
+  // 手背筋线
+  for (let i = 0; i < 3; i++) {
+    const t = new THREE.Mesh(new THREE.CapsuleGeometry(0.0020, 0.040, 2, 5), MAT_GLOVE_PAD);
+    t.position.set(palmX - 0.019, ay + 0.014, az + 0.024 - i * 0.020);
+    t.rotation.set(0.32, 0, 0.10);
+    H.add(t);
+  }
+  // 掌肉（朝护木一侧）
+  H.add(ball(0.030, MAT_GLOVE, palmX + 0.020, ay - 0.004, az + 0.004, 0.55, 1.15, 1.30));
+  // 掌根
+  H.add(ball(0.026, MAT_GLOVE, palmX + 0.002, ay - 0.040, az + 0.040, 0.72, 1.0, 1.2));
+  // 手背护片
+  const pad = VM(0.006, 0.046, 0.062, 0.003, MAT_GLOVE_PAD);
+  pad.position.set(palmX - 0.015, ay + 0.010, az + 0.004);
+  pad.rotation.set(0.03, 0, -0.14);
+  H.add(pad);
+  // 指根护甲（横跨指根）
+  const knuckleBar = VM(0.008, 0.016, 0.070, 0.005, MAT_GLOVE_PAD);
+  knuckleBar.position.set(palmX + 0.006, ay + 0.040, az + 0.004);
+  knuckleBar.rotation.set(0, 0, -0.42);
+  H.add(knuckleBar);
+  // 缝线
+  for (let i = 0; i < 2; i++) {
+    const seam = new THREE.Mesh(new THREE.CapsuleGeometry(0.0011, 0.050, 2, 5), MAT_STITCH);
+    seam.position.set(palmX - 0.021, ay + 0.010 - i * 0.030, az + 0.010);
+    seam.rotation.set(0, 0, Math.PI / 2 - 0.14);
+    H.add(seam);
+  }
 
-  /* 拇指：沿护木近侧前伸，略向上贴住护木 */
-  const th0 = new THREE.Vector3(sx * 0.072, -0.048, 0.044);
-  const th1 = new THREE.Vector3(sx * 0.080, -0.014, -0.014);
-  const th2 = new THREE.Vector3(sx * 0.066, 0.006, -0.076);
-  const th3 = new THREE.Vector3(sx * 0.046, 0.018, -0.112);
-  P.add(boneMesh(th0, th1, 0.0155, MAT_GLOVE));
-  P.add(boneMesh(th1, th2, 0.0142, MAT_GLOVE));
-  P.add(boneMesh(th2, th3, 0.0122, MAT_GLOVE));
-  P.add(ball(0.0142, MAT_GLOVE_DARK, th1.x, th1.y, th1.z));
-  P.add(ball(0.0126, MAT_GLOVE_DARK, th2.x, th2.y, th2.z));
-  P.add(ball(0.0118, MAT_GLOVE, th3.x, th3.y, th3.z));
-  /* 拇指根肉厚 */
-  P.add(ball(0.0195, MAT_GLOVE_PAD, sx * 0.052, -0.036, 0.052, 1.0, 0.9, 1.1));
-  /* 拇指缝线 */
-  const thSeam = new THREE.Mesh(new THREE.CapsuleGeometry(0.0010, 0.060, 2, 5), MAT_STITCH);
-  thSeam.position.set(sx * 0.068, 0.010, 0.012);
-  thSeam.rotation.set(Math.PI / 2 - 0.2, 0, 0);
-  P.add(thSeam);
+  /* 四指：从掌顶部越轨，扣到右侧（镜头最可见的一段） */
+  const fz = [az - 0.035, az - 0.011, az + 0.013, az + 0.036];
+  const fr = [0.0120, 0.0124, 0.0115, 0.0100];
+  const arcA = [2.30, 1.86, 1.36, 0.82, 0.24];
+  const arcR = [0.047, 0.055, 0.0575, 0.0515, 0.0415];
+  for (let i = 0; i < 4; i++) {
+    const pts = [];
+    for (let k = 0; k < 5; k++) {
+      const ang = arcA[k] - i * 0.012;
+      const rr = arcR[k] * (1 - i * 0.007);
+      pts.push(new THREE.Vector3(
+        ax + Math.cos(ang) * rr,
+        ay + Math.sin(ang) * rr,
+        fz[i] + (k === 4 ? -0.004 : 0)
+      ));
+    }
+    buildFinger(H, pts, fr[i], MAT_GLOVE);
+    H.add(ball(fr[i] * 1.02, MAT_GLOVE_DARK, pts[0].x, pts[0].y, pts[0].z, 1.1, 0.9, 1.0));
+  }
 
-  /* 小臂：从手腕向右下延伸，出画面右下 */
-  const wrist = new THREE.Vector3(sx * 0.058, -0.056, 0.070);
-  const dirOut = new THREE.Vector3(0.34, -0.86, 0.38).normalize();
-  P.add(makeSleeve(wrist, dirOut, 0.34, 0.0335, 0.0295));
+  /* 拇指：沿护木左缘前伸 */
+  const th = [
+    new THREE.Vector3(palmX + 0.004, ay - 0.036, az + 0.048),
+    new THREE.Vector3(ax - R - 0.006, ay - 0.010, az + 0.008),
+    new THREE.Vector3(ax - R - 0.002, ay + 0.012, az - 0.036),
+    new THREE.Vector3(ax - R + 0.004, ay + 0.022, az - 0.064),
+  ];
+  const tr = [0.0182, 0.0158, 0.0136, 0.0110];
+  for (let i = 0; i < 3; i++) H.add(limb(th[i], th[i + 1], tr[i], tr[i + 1], MAT_GLOVE));
+  H.add(ball(0.0110, MAT_GLOVE, th[3].x, th[3].y, th[3].z));
+  H.add(ball(0.0084, MAT_GLOVE_PAD, th[3].x, th[3].y, th[3].z, 1.0, 0.85, 1.0));
 
-  H.scale.setScalar(sc);
+  /* 腕 + 小臂 */
+  const wrist = new THREE.Vector3(palmX + 0.004, ay - 0.050, az + 0.062);
+  const dirOut = new THREE.Vector3(0.50, -0.80, 0.26).normalize();
+  H.add(makeSleeve(wrist, dirOut, 0.28, 0.0278, 0.0282));
+
+  H.scale.setScalar(cfg.scale ?? 1);
   return H;
 }
 
-/* ---------- 右手（握把） ---------- */
+/* 右手：握把。掌在握把 side 侧，四指绕过前侧到另一侧，拇指压后上方。 */
 function makeGripHand(cfg = {}) {
   const H = new THREE.Group();
-  const C = new THREE.Vector3(cfg.cx || 0, cfg.cy ?? -0.098, cfg.cz ?? -0.145);
-  const R = cfg.R ?? 0.044;
-  const axis = new THREE.Vector3(0, 1, 0);
-  const u = new THREE.Vector3(1, 0, 0);
-  const v = new THREE.Vector3(0, 0, -1);
+  const side = cfg.side ?? 1;
+  const C = new THREE.Vector3(cfg.cx || 0, cfg.cy ?? -0.095, cfg.cz ?? -0.125);
+  const R = cfg.R ?? 0.043;
+  const palmX = C.x + side * (R + 0.016);
+  const palmZ = C.z + 0.024;
 
-  // 指节高度（食指在上）
-  const defs = [
-    { along: 0.034, a: [-0.55, 0.30, 1.16, 1.90], r: 0.0132 },
-    { along: 0.012, a: [-0.52, 0.34, 1.22, 1.98], r: 0.0138 },
-    { along: -0.012, a: [-0.50, 0.30, 1.16, 1.90], r: 0.0128 },
-    { along: -0.034, a: [-0.46, 0.24, 1.06, 1.74], r: 0.0114 },
+  /* 掌：背板 + 掌肉 + 掌根 */
+  const back = VM(0.020, 0.082, 0.060, 0.009, MAT_GLOVE);
+  back.position.set(palmX, C.y - 0.004, palmZ);
+  back.rotation.set(0.02, side * 0.10, side * 0.05);
+  H.add(back);
+  H.add(ball(0.025, MAT_GLOVE, palmX - side * 0.008, C.y - 0.006, palmZ - 0.004, 1.0, 1.45, 1.0));
+  H.add(ball(0.023, MAT_GLOVE, palmX - side * 0.008, C.y - 0.042, palmZ + 0.006, 1.0, 1.0, 1.0));
+  // 手背护片
+  const pad = VM(0.008, 0.062, 0.048, 0.004, MAT_GLOVE_PAD);
+  pad.position.set(palmX + side * 0.012, C.y - 0.004, palmZ - 0.004);
+  pad.rotation.set(0.02, side * 0.10, side * 0.05);
+  H.add(pad);
+  // 指根凸起
+  for (let i = 0; i < 4; i++) {
+    H.add(ball(0.0115, MAT_GLOVE_PAD,
+      palmX + side * 0.006, C.y + 0.030 - i * 0.023, palmZ + 0.018,
+      1.05, 0.85, 1.0));
+  }
+  // 手背缝线
+  for (let i = 0; i < 2; i++) {
+    const seam = new THREE.Mesh(new THREE.CapsuleGeometry(0.0011, 0.046, 2, 5), MAT_STITCH);
+    seam.position.set(palmX + side * 0.013, C.y - 0.006, palmZ + 0.014 - i * 0.026);
+    seam.rotation.set(Math.PI / 2, 0, 0);
+    H.add(seam);
+  }
+
+  /* 四指：y 方向排开，绕握把前侧包到另一侧 */
+  const fy = [C.y + 0.030, C.y + 0.006, C.y - 0.018, C.y - 0.042];
+  const fr = [0.0116, 0.0120, 0.0112, 0.0099];
+  const startA = [0.30, 0.34, 0.30, 0.26];
+  const endA = [-2.45, -2.62, -2.52, -2.30];
+  const rx = R + 0.008, rz = R + 0.010;
+  for (let i = 0; i < 4; i++) {
+    const pts = [];
+    for (let k = 0; k < 5; k++) {
+      const t = k / 4;
+      const ang = startA[i] + (endA[i] - startA[i]) * t;
+      const rr = 1 - 0.03 * t;
+      pts.push(new THREE.Vector3(
+        C.x + side * Math.cos(ang) * rx * rr,
+        fy[i] + (k === 4 ? 0.002 : 0),
+        C.z + Math.sin(ang) * rz * rr
+      ));
+    }
+    buildFinger(H, pts, fr[i], MAT_GLOVE);
+    H.add(ball(fr[i] * 1.02, MAT_GLOVE_DARK, pts[0].x, pts[0].y, pts[0].z, 1.1, 0.9, 1.0));
+  }
+
+  /* 拇指：压住握把后上侧，指向枪口方向 */
+  const th = [
+    new THREE.Vector3(palmX - side * 0.006, C.y + 0.040, palmZ - 0.004),
+    new THREE.Vector3(C.x + side * 0.020, C.y + 0.054, C.z - 0.020),
+    new THREE.Vector3(C.x - side * 0.014, C.y + 0.050, C.z - 0.038),
+    new THREE.Vector3(C.x - side * 0.030, C.y + 0.042, C.z - 0.042),
   ];
-  defs.forEach((d) => {
-    curledFinger(H, C, axis, u, v, R, d.a, d.along, d.r, MAT_GLOVE, MAT_GLOVE_DARK);
-  });
+  const tr = [0.0180, 0.0152, 0.0132, 0.0108];
+  for (let i = 0; i < 3; i++) H.add(limb(th[i], th[i + 1], tr[i], tr[i + 1], MAT_GLOVE));
+  H.add(ball(0.0108, MAT_GLOVE, th[3].x, th[3].y, th[3].z));
+  H.add(ball(0.020, MAT_GLOVE_PAD, palmX - side * 0.006, C.y + 0.030, palmZ + 0.004, 1.0, 0.9, 1.1));
 
-  const P = new THREE.Group();
-  P.position.copy(C);
-  H.add(P);
-  // 掌（在握把右后方）
-  const palm = VM(0.044, 0.086, 0.040, 0.016, MAT_GLOVE);
-  palm.position.set(0.034, -0.002, 0.030);
-  palm.rotation.set(0.0, 0.2, 0.12);
-  P.add(palm);
-  // 掌背护片
-  const pad = VM(0.020, 0.052, 0.030, 0.008, MAT_GLOVE_PAD);
-  pad.position.set(0.049, -0.004, 0.028);
-  pad.rotation.set(0, 0.25, 0.1);
-  P.add(pad);
-  // 拇指：绕到握把左侧
-  const t0 = new THREE.Vector3(0.036, 0.050, 0.026);
-  const t1 = new THREE.Vector3(0.006, 0.058, -0.012);
-  const t2 = new THREE.Vector3(-0.026, 0.050, -0.030);
-  P.add(boneMesh(t0, t1, 0.0155, MAT_GLOVE));
-  P.add(boneMesh(t1, t2, 0.0135, MAT_GLOVE));
-  P.add(ball(0.0148, MAT_GLOVE_DARK, t1.x, t1.y, t1.z));
-  P.add(ball(0.0126, MAT_GLOVE, t2.x, t2.y, t2.z));
-
-  // 手腕 → 小臂向右下出画
-  const wrist = new THREE.Vector3(0.050, -0.060, 0.030);
-  const dirOut = new THREE.Vector3(0.62, -0.78, 0.10).normalize();
-  P.add(makeSleeve(wrist, dirOut, 0.26, 0.0315, 0.0285));
+  /* 手腕 + 小臂：向右下伸出画面 */
+  const wrist = new THREE.Vector3(palmX - side * 0.004, C.y - 0.040, palmZ + 0.020);
+  const dirOut = new THREE.Vector3(side * 0.58, -0.80, 0.15).normalize();
+  H.add(makeSleeve(wrist, dirOut, 0.27, 0.0290, 0.0285));
 
   return H;
+}
+
+/* ---------- 换弹时副手拿的弹匣 ---------- */
+function makeHandMag(len = 0.17, w = 0.042, d = 0.074, mat = MAT_POLY) {
+  const g = new THREE.Group();
+  const body = VM(w, len, d, 0.009, mat);
+  g.add(body);
+  const plate = VM(w * 1.14, 0.013, d * 1.06, 0.004, MAT_POLY2);
+  plate.position.y = -len / 2;
+  g.add(plate);
+  const rib = VM(w * 1.02, len * 0.62, d * 0.55, 0.006, MAT_POLY2);
+  rib.position.set(0, -len * 0.06, 0);
+  g.add(rib);
+  return g;
 }
 
 /* ---------- 红点镜 ---------- */
@@ -2653,24 +2797,26 @@ function makeRedDot(r = 0.021, matBody = MAT_POLY) {
   const bot = VM(W, fw, 0.008, 0.002, matBody); bot.position.set(0, -oy, 0.004); g.add(bot);
   const lf = VM(fw, Hh, 0.008, 0.002, matBody); lf.position.set(-ox, 0, 0.004); g.add(lf);
   const rt = VM(fw, Hh, 0.008, 0.002, matBody); rt.position.set(ox, 0, 0.004); g.add(rt);
-  // 镜片（朝后，可见）
+  // 镜片（朝后，可见）：桌面端换成场景 RT，移动端保留染色玻璃
   const lens = new THREE.Mesh(
     new THREE.CircleGeometry(r * 0.86, 26),
     new THREE.MeshBasicMaterial({ map: TEX_LENS, transparent: true, opacity: 0.97 })
   );
   lens.position.z = 0.001;
+  lens.renderOrder = 2;
   g.add(lens);
+  g.userData.lens = lens;
   // 镜片外圈金属环
   const rim = new THREE.Mesh(new THREE.TorusGeometry(r * 0.90, 0.0026, 6, 24), MAT_STEEL_DK);
   rim.position.z = 0.002;
   g.add(rim);
   // 红点（略发光）
-  const dotCore = new THREE.Mesh(new THREE.CircleGeometry(0.0016, 10),
-    new THREE.MeshBasicMaterial({ color: 0xff3a1e }));
+  const dotCore = new THREE.Mesh(new THREE.CircleGeometry(0.00095, 10),
+    new THREE.MeshBasicMaterial({ color: 0xff4226, toneMapped: false }));
   dotCore.position.z = 0.0035;
   g.add(dotCore);
-  const dotGlow = new THREE.Mesh(new THREE.CircleGeometry(0.0042, 12),
-    new THREE.MeshBasicMaterial({ color: 0xff2a10, transparent: true, opacity: 0.35, blending: THREE.AdditiveBlending, depthWrite: false }));
+  const dotGlow = new THREE.Mesh(new THREE.CircleGeometry(0.0024, 12),
+    new THREE.MeshBasicMaterial({ color: 0xff2a10, transparent: true, opacity: 0.30, blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false }));
   dotGlow.position.z = 0.0032;
   g.add(dotGlow);
   // 调节旋钮（右侧）
@@ -2719,6 +2865,11 @@ function buildRifle() {
   const ch = VM(0.024, 0.009, 0.036, 0.004, MAT_STEEL_DK);
   ch.position.set(0.008, 0.040, -0.162);
   G.add(ch);
+  const chargeG = new THREE.Group();
+  chargeG.position.copy(ch.position);
+  ch.position.set(0, 0, 0);
+  chargeG.add(ch);
+  G.add(chargeG);
   // 机匣侧面护板 / 销钉（近侧，增加层次）
   const sidePlate = VM(0.006, 0.048, 0.150, 0.004, MAT_POLY);
   sidePlate.position.set(-0.0305, -0.006, -0.236);
@@ -2876,10 +3027,25 @@ function buildRifle() {
   const rearPlate = VM(0.034, 0.046, 0.008, 0.004, MAT_STEEL_DK);
   rearPlate.position.set(0, -0.006, -0.163);
   G.add(rearPlate);
+  // 后部细节：QD 背带环 / 铭牌 / 分解销（开镜时不会被空白矩形糊住）
+  const qd = new THREE.Mesh(new THREE.TorusGeometry(0.0075, 0.0021, 5, 10), MAT_STEEL);
+  qd.position.set(-0.020, -0.032, -0.152);
+  qd.rotation.y = Math.PI / 2;
+  G.add(qd);
+  const namePlate = VM(0.026, 0.012, 0.0035, 0.0016, MAT_STEEL_DK);
+  namePlate.position.set(0.002, -0.030, -0.158);
+  G.add(namePlate);
+  for (const sx of [-1, 1]) {
+    const pin = new THREE.Mesh(new THREE.CylinderGeometry(0.0032, 0.0032, 0.005, 8), MAT_STEEL);
+    pin.position.set(sx * 0.018, 0.020, -0.157);
+    pin.rotation.x = Math.PI / 2;
+    G.add(pin);
+  }
 
 
   // 红点（装在机匣前段上方，靠近相机）
-  const optic = makeRedDot(0.0195, MAT_POLY2);
+  const optic = makeRedDot(0.0235, MAT_POLY2);
+  optic.scale.setScalar(1.22);
   optic.position.set(0, 0.092, -0.212);
   G.add(optic);
   const opticMount = VM(0.028, 0.018, 0.044, 0.004, MAT_POLY2);
@@ -2893,13 +3059,21 @@ function buildRifle() {
   G.add(foregrip);
 
   const hands = new THREE.Group();
-  hands.add(makeSupportHand({ cy: -0.004, cz: -0.448, R: 0.0430, scale: 1.30 }));
-  hands.add(makeGripHand({ cy: -0.088, cz: -0.128, R: 0.043 }));
+  const supportHand = makeSupportHand({ cy: -0.004, cz: -0.448, R: 0.028, scale: 1.10 });
+  const gripHand = makeGripHand({ cy: -0.100, cz: -0.118, R: 0.042 });
+  const handMag = makeHandMag(0.175, 0.042, 0.072);
+  handMag.position.set(-0.010, -0.155, 0.095);
+  handMag.rotation.x = 0.12;
+  handMag.visible = false;
+  supportHand.add(handMag);
+  hands.add(supportHand);
+  hands.add(gripHand);
   G.add(hands);
 
   return {
-    id: 'rifle', group: G, muzzle, sight: new THREE.Vector3(0, 0.092, -0.240),
-    magGroup, hands, hip: { pos: [0.160, -0.210, -0.330], rot: [0.160, 0.110, -0.030], adsZ: -0.175 },
+    id: 'rifle', group: G, muzzle, sight: new THREE.Vector3(0, 0.092, -0.211),
+    lens: optic.userData.lens, magGroup, hands, supportHand, gripHand, charge: chargeG, handMag,
+    hip: { pos: [0.230, -0.225, -0.430], rot: [0.070, 0.300, 0.220], adsZ: -0.105 },
     eject: new THREE.Vector3(-0.032, 0.020, -0.200),
     recoil: 1.0,
   };
@@ -2910,20 +3084,22 @@ function buildRifle() {
    ========================================================= */
 function buildPistol() {
   const G = new THREE.Group();
+  const slideG = new THREE.Group();
+  G.add(slideG);
   // 套筒
   const slide = VM(0.044, 0.046, 0.208, 0.008, MAT_STEEL);
   slide.position.set(0, 0.012, -0.098);
-  G.add(slide);
+  slideG.add(slide);
   // 套筒防滑纹
   for (let i = 0; i < 7; i++) {
     const s = VM(0.0455, 0.030, 0.004, 0.001, MAT_STEEL_DK);
     s.position.set(0, 0.012, 0.000 - i * 0.0092);
-    G.add(s);
+    slideG.add(s);
   }
   // 抛壳口
   const port = VM(0.006, 0.016, 0.052, 0.002, MAT_VENT);
   port.position.set(0.0215, 0.020, -0.086);
-  G.add(port);
+  slideG.add(port);
   // 枪管口
   const bore = cylZ(0.011, 0.011, 0.016, MAT_VENT, 12);
   bore.position.set(0, 0.012, -0.206);
@@ -2931,14 +3107,14 @@ function buildPistol() {
   // 准星
   const fs = VM(0.006, 0.008, 0.010, 0.002, MAT_STEEL_DK);
   fs.position.set(0, 0.040, -0.188);
-  G.add(fs);
+  slideG.add(fs);
   // 照门
   const rs = VM(0.026, 0.007, 0.010, 0.002, MAT_STEEL_DK);
   rs.position.set(0, 0.040, 0.000);
-  G.add(rs);
+  slideG.add(rs);
   const rsNotch = VM(0.008, 0.004, 0.011, 0.001, MAT_VENT);
   rsNotch.position.set(0, 0.0435, 0.000);
-  G.add(rsNotch);
+  slideG.add(rsNotch);
 
   // 下枪身
   const frame = VM(0.040, 0.040, 0.170, 0.008, MAT_POLY);
@@ -2962,6 +3138,17 @@ function buildPistol() {
   magBase.position.set(0, -0.108, 0.002);
   gripG.add(magBase);
   G.add(gripG);
+
+  // 可掉落的弹匣（平时藏在握把里，换弹时抽出下落）
+  const magGroup = new THREE.Group();
+  magGroup.position.set(0, -0.152, 0.006);
+  const magBody = VM(0.030, 0.132, 0.046, 0.006, MAT_STEEL_DK);
+  magBody.position.set(0, 0.048, -0.006);
+  magGroup.add(magBody);
+  const magPlate = VM(0.048, 0.013, 0.058, 0.005, MAT_STEEL_DK);
+  magPlate.position.set(0, -0.018, -0.002);
+  magGroup.add(magPlate);
+  G.add(magGroup);
 
   // 扳机护圈
   const guard = VM(0.036, 0.008, 0.062, 0.003, MAT_POLY);
@@ -2989,17 +3176,22 @@ function buildPistol() {
   G.add(muzzle);
 
   const hands = new THREE.Group();
-  hands.add(makeGripHand({ cy: -0.066, cz: 0.004, R: 0.046 }));
-  const sh = makeSupportHand({ cy: -0.072, cz: -0.010, R: 0.050 });
-  sh.position.set(-0.012, -0.014, 0.012);
-  sh.rotation.z = -0.12;
-  hands.add(sh);
+  const gripHand = makeGripHand({ cy: -0.100, cz: 0.004, R: 0.040 });
+  const supportHand = makeGripHand({ side: -1, cx: -0.020, cy: -0.116, cz: 0.002, R: 0.040 });
+  supportHand.position.set(-0.006, -0.010, -0.006);
+  supportHand.rotation.set(0.02, 0.06, 0.10);
+  const handMag = makeHandMag(0.135, 0.030, 0.046, MAT_STEEL_DK);
+  handMag.position.set(-0.018, -0.130, 0.030);
+  handMag.visible = false;
+  supportHand.add(handMag);
+  hands.add(gripHand);
+  hands.add(supportHand);
   G.add(hands);
 
   return {
-    id: 'pistol', group: G, muzzle, sight: new THREE.Vector3(0, 0.043, -0.150),
-    magGroup: null, hands,
-    hip: { pos: [0.150, -0.150, -0.360], rot: [0.090, 0.180, -0.045], adsZ: -0.430 },
+    id: 'pistol', group: G, muzzle, sight: new THREE.Vector3(0, 0.043, -0.140),
+    magGroup, slide: slideG, hands, supportHand, gripHand, handMag,
+    hip: { pos: [0.148, -0.108, -0.385], rot: [0.070, 0.250, -0.035], adsZ: -0.270 },
     eject: new THREE.Vector3(0.030, 0.024, -0.086),
     recoil: 1.5,
   };
@@ -3082,15 +3274,15 @@ function buildShotgun() {
   trigger.rotation.x = 0.2;
   G.add(trigger);
 
-  // 枪托
-  const stockBody = VM(0.050, 0.090, 0.190, 0.016, MAT_FDE);
-  stockBody.position.set(0, -0.014, 0.100);
+  // 枪托：只保留贴肩的短托（长托会像一块木板怼在镜头前）
+  const stockBody = VM(0.048, 0.082, 0.072, 0.014, MAT_FDE);
+  stockBody.position.set(0, -0.016, 0.010);
   G.add(stockBody);
-  const cheek = VM(0.042, 0.018, 0.100, 0.006, MAT_OD);
-  cheek.position.set(0, 0.036, 0.086);
+  const cheek = VM(0.040, 0.016, 0.058, 0.006, MAT_OD);
+  cheek.position.set(0, 0.030, 0.002);
   G.add(cheek);
-  const buttPad = VM(0.054, 0.104, 0.022, 0.008, MAT_POLY2);
-  buttPad.position.set(0, -0.020, 0.190);
+  const buttPad = VM(0.052, 0.096, 0.018, 0.007, MAT_POLY2);
+  buttPad.position.set(0, -0.022, 0.046);
   G.add(buttPad);
   const sling = new THREE.Mesh(new THREE.TorusGeometry(0.010, 0.0028, 6, 12), MAT_STEEL);
   sling.position.set(-0.040, -0.040, -0.440);
@@ -3098,14 +3290,16 @@ function buildShotgun() {
   G.add(sling);
 
   const hands = new THREE.Group();
-  hands.add(makeSupportHand({ cy: -0.014, cz: -0.505, R: 0.062 }));
-  hands.add(makeGripHand({ cy: -0.094, cz: -0.112, R: 0.048 }));
+  const supportHand = makeSupportHand({ cy: -0.014, cz: -0.500, R: 0.038 });
+  const gripHand = makeGripHand({ cy: -0.106, cz: -0.100, R: 0.042 });
+  hands.add(supportHand);
+  hands.add(gripHand);
   G.add(hands);
 
   return {
-    id: 'shotgun', group: G, muzzle, sight: new THREE.Vector3(0, 0.040, -0.560),
-    magGroup: null, hands,
-    hip: { pos: [0.170, -0.210, -0.310], rot: [0.160, 0.095, -0.030], adsZ: -0.255 },
+    id: 'shotgun', group: G, muzzle, sight: new THREE.Vector3(0, 0.036, -0.430),
+    magGroup: null, pump: pumpG, hands, supportHand, gripHand,
+    hip: { pos: [0.205, -0.218, -0.425], rot: [0.120, 0.260, -0.030], adsZ: -0.230 },
     eject: new THREE.Vector3(0.040, 0.010, -0.190),
     recoil: 2.0,
   };
@@ -3113,23 +3307,69 @@ function buildShotgun() {
 
 /* ---------- 组装三种武器 ---------- */
 const VM_BUILDERS = [buildPistol, buildRifle, buildShotgun];
+const VM_SCALE = 1.14;   // 视模型整体放大，让手 / 枪在 1440x900 下更可读
 const vms = VM_BUILDERS.map((f) => f());
 vms.forEach((v) => { v.group.visible = false; gunGroup.add(v.group); });
+gunGroup.scale.setScalar(VM_SCALE);
 let activeVM = vms[1];
 
 /* ---------- 视模型专用补光（范围很小，不影响场景） ---------- */
-const vmKey = new THREE.PointLight(0xffe0bc, 1.05, 2.8, 2.0);
-vmKey.position.set(0.58, 0.60, 0.52);
+const vmKey = new THREE.PointLight(0xffdcb4, 2.35, 3.0, 2.0);
+vmKey.position.set(-0.30, 0.52, 0.34);
 camera.add(vmKey);
-const vmRim = new THREE.PointLight(0x9dc6ff, 0.45, 2.4, 2.0);
-vmRim.position.set(-0.58, 0.34, 0.46);
+const vmRim = new THREE.PointLight(0x9dc6ff, 0.55, 2.6, 2.0);
+vmRim.position.set(0.62, 0.24, 0.30);
 camera.add(vmRim);
-const vmFill = new THREE.PointLight(0xffd6b0, 0.35, 1.8, 2.0);
-vmFill.position.set(-0.12, -0.52, 0.22);
+const vmFill = new THREE.PointLight(0xffcfae, 1.25, 2.4, 2.0);
+vmFill.position.set(-0.10, -0.30, 0.42);
 camera.add(vmFill);
-const vmEdge = new THREE.PointLight(0xbfd8ff, 0.95, 1.7, 2.0);
-vmEdge.position.set(-0.34, 0.44, -0.72);
+const vmEdge = new THREE.PointLight(0xbfd8ff, 1.15, 2.0, 2.0);
+vmEdge.position.set(-0.36, 0.46, -0.78);
 camera.add(vmEdge);
+
+/* ---------- 红点镜：实时场景 RT（桌面），移动端退回染色镜片 ---------- */
+let sightRT = null, sightCam = null, sightTick = 0;
+if (!MOBILE) {
+  sightRT = new THREE.WebGLRenderTarget(320, 320, {
+    type: THREE.HalfFloatType, depthBuffer: true, stencilBuffer: false,
+    minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter,
+  });
+  sightCam = new THREE.PerspectiveCamera(32, 1, 0.05, 620);
+  const lensMat = new THREE.MeshBasicMaterial({ map: sightRT.texture, color: 0xd6dde2, toneMapped: false });
+  vms.forEach((v) => { if (v.lens) v.lens.material = lensMat; });
+}
+const _sightPos = new THREE.Vector3();
+const _sightQ = new THREE.Quaternion();
+const _sightScale = new THREE.Vector3();
+function renderSightTexture() {
+  if (!sightRT || !activeVM.lens) return;
+  sightTick++;
+  if (sightTick & 1) return;   // 隔帧渲染，省一半开销
+  const lens = activeVM.lens;
+  camera.updateMatrixWorld(true);
+  lens.updateWorldMatrix(true, false);
+  _sightPos.setFromMatrixPosition(lens.matrixWorld);
+  // 注意：matrixWorld 含视模型缩放，必须 decompose 才能拿到正确旋转
+  lens.matrixWorld.decompose(_sightPos, _sightQ, _sightScale);
+  sightCam.position.copy(_sightPos);
+  sightCam.quaternion.copy(_sightQ);
+  sightCam.fov = ads ? 26 : 40;
+  sightCam.updateProjectionMatrix();
+  sightCam.updateMatrixWorld(true);
+  gunGroup.visible = false;
+  const refMesh = wet && wet.reflector;
+  const refVis = refMesh ? refMesh.visible : false;
+  if (refMesh) refMesh.visible = false;          // 反射 pass 太贵，镜内省略
+  const shadowAuto = renderer.shadowMap.autoUpdate;
+  renderer.shadowMap.autoUpdate = false;         // 复用主视角阴影贴图
+  const prevRT = renderer.getRenderTarget();
+  renderer.setRenderTarget(sightRT);
+  renderer.render(scene, sightCam);
+  renderer.setRenderTarget(prevRT);
+  renderer.shadowMap.autoUpdate = shadowAuto;
+  if (refMesh) refMesh.visible = refVis;
+  gunGroup.visible = true;
+}
 
 /* ---------- 枪口焰 ---------- */
 const flashTex = (() => {
@@ -3196,11 +3436,38 @@ const vmAnim = {
   kickPos: 0, kickVel: 0,
   kickRot: 0, kickRotVel: 0,
   reloadK: 0,
+  reloadP: 0,
+  reloadDur: 1,
   swayT: 0,
   bobT: 0,
   magDrop: 0,
   switchK: 0,
 };
+// 换弹关键帧：t, x,y,z, rx,ry,rz（相对基础位置）
+function keyLerp(p, keys) {
+  if (p <= keys[0][0]) return keys[0].slice(1);
+  for (let i = 0; i < keys.length - 1; i++) {
+    const a = keys[i], b = keys[i + 1];
+    if (p <= b[0]) {
+      let t = (p - a[0]) / Math.max(0.0001, b[0] - a[0]);
+      t = t * t * (3 - 2 * t);
+      const out = [];
+      for (let k = 1; k < a.length; k++) out.push(a[k] + (b[k] - a[k]) * t);
+      return out;
+    }
+  }
+  return keys[keys.length - 1].slice(1);
+}
+const RELOAD_HAND_KEYS = [
+  [0.00, 0, 0, 0, 0, 0, 0],
+  [0.10, 0, 0, 0, 0, 0, 0],
+  [0.30, -0.03, -0.10, 0.04, 0.42, 0, -0.30],
+  [0.46, -0.035, -0.125, 0.07, 0.52, 0, -0.34],
+  [0.64, 0.025, -0.065, 0.235, 0.16, 0, 0.06],
+  [0.76, 0.015, -0.03, 0.245, 0.05, 0, 0.02],
+  [0.87, 0, -0.01, 0.05, 0, 0, 0],
+  [1.00, 0, 0, 0, 0, 0, 0],
+];
 const _vmPos = new THREE.Vector3();
 const _vmRot = new THREE.Euler(0, 0, 0, 'YXZ');
 
@@ -3223,9 +3490,15 @@ function vmPoseUpdate(dt, speedK, onGround) {
   vmAnim.aim += (wantAim - vmAnim.aim) * Math.min(1, dt * 11);
   const a = vmAnim.aim;
   const aEased = a * a * (3 - 2 * a);
+  crosshairEl.style.opacity = aEased > 0.35 ? '0' : '';
 
-  // 换弹过渡
-  vmAnim.reloadK += ((reloading ? 1 : 0) - vmAnim.reloadK) * Math.min(1, dt * 7);
+  // 换弹过渡 + 进度
+  vmAnim.reloadK += ((reloading ? 1 : 0) - vmAnim.reloadK) * Math.min(1, dt * 9);
+  if (reloading && vmAnim.reloadDur > 0) {
+    vmAnim.reloadP = Math.min(1, Math.max(0, 1 - Math.max(0, reloadTimer) / vmAnim.reloadDur));
+  } else if (!reloading) {
+    vmAnim.reloadP = Math.min(1, vmAnim.reloadP + dt * 5);
+  }
 
   // 切枪过渡
   vmAnim.switchK *= Math.exp(-7 * dt);
@@ -3243,13 +3516,17 @@ function vmPoseUpdate(dt, speedK, onGround) {
   // 腰射位姿
   const hipX = hip.pos[0], hipY = hip.pos[1], hipZ = hip.pos[2];
   const hipRX = hip.rot[0], hipRY = hip.rot[1], hipRZ = hip.rot[2];
-  // 开镜位姿：把瞄具推到画面正中
-  const adsX = -sight.x, adsY = -sight.y, adsZ = (activeVM.hip.adsZ ?? -0.135);
+  // 开镜位姿：把瞄具推到画面正中（视模型整体放大后做补偿）
+  const S = VM_SCALE;
+  const adsX = -sight.x * S, adsY = -sight.y * S;
+  const adsZ = (activeVM.hip.adsZ ?? -0.135) + sight.z * (1 - S);
 
   const rl = vmAnim.reloadK;
-  const dipY = Math.sin(rl * Math.PI) * 0.085;
-  const dipRotX = -Math.sin(rl * Math.PI) * 0.30;
-  const dipRotZ = Math.sin(rl * Math.PI) * 0.42;
+  const rp = Math.min(1, Math.max(0, vmAnim.reloadP));
+  const bump = Math.sin(Math.PI * Math.min(1, rp * 1.04));
+  const dipY = bump * 0.100 * rl;
+  const dipRotX = -bump * 0.26 * rl;
+  const dipRotZ = bump * 0.40 * rl;
   const sw = vmAnim.switchK;
 
   // 走路摆动
@@ -3277,12 +3554,60 @@ function vmPoseUpdate(dt, speedK, onGround) {
   );
   gunGroup.rotation.copy(_vmRot);
 
-  // 换弹时弹匣动作
-  if (activeVM.magGroup) {
-    const drop = Math.max(0, Math.sin(rl * Math.PI * 1.15));
-    activeVM.magGroup.position.y = -0.058 - drop * 0.14;
-    activeVM.magGroup.position.z = -0.232 - drop * 0.02;
-    activeVM.magGroup.rotation.z = drop * 0.35;
+  /* ---------- 换弹：副手 / 弹匣 / 枪机 ---------- */
+  const sh = activeVM.supportHand;
+  if (sh) {
+    if (!sh.userData.base) sh.userData.base = { p: sh.position.clone(), r: sh.rotation.clone() };
+    const kf = keyLerp(rp, RELOAD_HAND_KEYS);
+    const kb = sh.userData.base;
+    sh.position.set(kb.p.x + kf[0] * rl, kb.p.y + kf[1] * rl, kb.p.z + kf[2] * rl);
+    sh.rotation.set(kb.r.x + kf[3] * rl, kb.r.y + kf[4] * rl, kb.r.z + kf[5] * rl);
+  }
+  if (activeVM.handMag) {
+    activeVM.handMag.visible = rl > 0.35 && rp > 0.31 && rp < 0.80;
+  }
+  const mg = activeVM.magGroup;
+  if (mg) {
+    if (!mg.userData.base) mg.userData.base = mg.position.clone();
+    const mb = mg.userData.base;
+    let my = mb.y, mz = mb.z, mrz = 0, mvis = true;
+    if (rl > 0.02 && rp > 0.02) {
+      if (rp < 0.08) {
+        // 已入膛
+      } else if (rp < 0.34) {
+        const k = (rp - 0.08) / 0.26;
+        my = mb.y - 0.50 * k * k;
+        mz = mb.z + 0.075 * k;
+        mrz = 0.9 * k;
+      } else if (rp < 0.68) {
+        mvis = false;
+        my = mb.y - 0.50;
+      } else if (rp < 0.82) {
+        const k = (rp - 0.68) / 0.14;
+        my = mb.y - 0.17 * (1 - k);
+        mz = mb.z + 0.025 * (1 - k);
+        mrz = 0.22 * (1 - k);
+      }
+    }
+    mg.visible = mvis;
+    mg.position.set(mb.x, my, mz);
+    mg.rotation.z = mrz;
+  }
+  // 枪机 / 套筒 / 泵动
+  const cyc = (a, b) => {
+    const t = Math.min(1, Math.max(0, (rp - a) / (b - a)));
+    return Math.sin(t * Math.PI);
+  };
+  if (activeVM.charge) {
+    if (!activeVM.charge.userData.base) activeVM.charge.userData.base = activeVM.charge.position.clone();
+    activeVM.charge.position.z = activeVM.charge.userData.base.z + cyc(0.82, 0.97) * 0.048 * rl;
+  }
+  if (activeVM.slide) {
+    activeVM.slide.position.z = cyc(0.78, 0.96) * 0.026 * rl;
+  }
+  if (activeVM.pump) {
+    if (!activeVM.pump.userData.base) activeVM.pump.userData.base = activeVM.pump.position.clone();
+    activeVM.pump.position.z = activeVM.pump.userData.base.z + cyc(0.80, 0.98) * 0.070 * rl;
   }
 
   // 枪口焰
@@ -3918,6 +4243,8 @@ function reload() {
   if (reloading || ammo === w.mag) return;
   reloading = true;
   reloadTimer = w.reload || 0.9;
+  vmAnim.reloadDur = reloadTimer;
+  vmAnim.reloadP = 0;
   audio.reload(currentWeapon);
   updateHUD();
 }
@@ -5942,11 +6269,8 @@ canvas.addEventListener('click', () => {
 window.addEventListener('resize', () => {
   camera.aspect = window.innerWidth / window.innerHeight;
   camera.updateProjectionMatrix();
-  renderer.setSize(window.innerWidth, window.innerHeight);
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, PERF.dprCap));
-  composer.setSize(window.innerWidth, window.innerHeight);
-  bloom.resolution.set(window.innerWidth, window.innerHeight);
-  renderer.getDrawingBufferSize(gradePass.uniforms.uRes.value);
+  // 先按当前画质档重算 DPR，再同步尺寸（包括 composer / bloom / FXAA）
+  applyQuality(QUALITY.tier, QUALITY.reason);
   syncOrientation();
 });
 
@@ -5982,6 +6306,30 @@ const dist = createDistance({
   fogColor: 0x9ba09e,
 });
 
+/* 贴图采样统一：三线性 mipmap + 各向异性过滤，压掉远处集装箱/地面的纹理闪烁。
+   只处理 canvas 生成的贴图（数据贴图保持各自 filter）。 */
+(function normalizeCanvasTextures() {
+  const maxAniso = renderer.capabilities.getMaxAnisotropy();
+  const seen = new Set();
+  const keys = ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'emissiveMap', 'alphaMap', 'aoMap', 'bumpMap'];
+  scene.traverse((o) => {
+    if (!o.material) return;
+    const mats = Array.isArray(o.material) ? o.material : [o.material];
+    for (const m of mats) {
+      for (const k of keys) {
+        const t = m[k];
+        if (!t || !t.isCanvasTexture || seen.has(t)) continue;
+        seen.add(t);
+        t.generateMipmaps = true;
+        t.minFilter = THREE.LinearMipmapLinearFilter;
+        t.magFilter = THREE.LinearFilter;
+        t.anisotropy = Math.min(8, maxAniso);
+        t.needsUpdate = true;
+      }
+    }
+  });
+})();
+
 const clock = new THREE.Clock();
 let debugCam = false;
 let fpsSmooth = 60;
@@ -5995,6 +6343,19 @@ function animate() {
   lastFrameMs = nowMs;
   if (rawDt > 0.0005 && rawDt < 1) {
     fpsSmooth += (1 / rawDt - fpsSmooth) * 0.06;
+  }
+
+  // 自动降档：游戏中持续 3s 低于 45fps 就从 high 落到 medium，只降不升（避免振荡）。
+  if (QUALITY.auto && QUALITY.tier === 'high' && state === 'playing') {
+    QUALITY.warmup += dt;
+    if (QUALITY.warmup > 4) {
+      if (fpsSmooth < 45) QUALITY.lowFpsTime += dt;
+      else QUALITY.lowFpsTime = Math.max(0, QUALITY.lowFpsTime - dt * 2);
+      if (QUALITY.lowFpsTime >= 3) {
+        QUALITY.auto = false;   // 本次会话只自动降一次
+        applyQuality('medium', 'auto: fps<45 for 3s');
+      }
+    }
   }
 
   if (state === 'playing') {
@@ -6086,6 +6447,8 @@ function animate() {
 
   // per-frame draw-call accounting (debug): info is otherwise reset by the
   // composer's final fullscreen pass, which always reports 1 call.
+  renderSightTexture();
+
   renderer.info.autoReset = false;
   renderer.info.reset();
   composer.render();
@@ -6096,6 +6459,7 @@ function animate() {
     dpr: +renderer.getPixelRatio().toFixed(2),
     mobile: MOBILE,
     perf: PERF_INFO,
+    quality: qualityInfo(),
   };
 }
 animate();
@@ -6105,6 +6469,18 @@ animate();
    ========================================================= */
 window.__game = {
   start: (noLock = true) => startGame(noLock),
+  // 画质：'high' | 'medium' 手动锁档；'auto' 重新开启自动降档
+  setQuality: (tier = 'auto') => {
+    if (tier === 'auto') {
+      QUALITY.auto = true;
+      QUALITY.lowFpsTime = 0;
+      QUALITY.warmup = 0;
+      return applyQuality('high', 'auto re-armed');
+    }
+    QUALITY.auto = false;   // 手动选择后不再自动降档
+    return applyQuality(tier, 'manual');
+  },
+  getQuality: () => qualityInfo(),
   pause: () => pauseGame(),
   resume: () => resumeGame(),
   restart: () => restartGame(),
@@ -6179,6 +6555,7 @@ window.__game = {
     return { wallDist: +wd.toFixed(2), dir: d.toArray().map(n => +n.toFixed(3)), hits };
   },
   reload: () => reload(),
+  reloadEmpty: () => { ammo = 0; reload(); return { ammo, reloading, dur: vmAnim.reloadDur }; },
   switchWeapon: (i) => switchWeapon(i),
   setAds: (v) => { ads = !!v; },
   setHip: (x, y, z, rx, ry, rz) => { const h = activeVM.hip; h.pos[0]=x; h.pos[1]=y; h.pos[2]=z; if (rx!==undefined) { h.rot[0]=rx; h.rot[1]=ry; h.rot[2]=rz; } },
@@ -6477,7 +6854,7 @@ window.__game = {
   grade: () => gradePass.uniforms,
   vig: (on) => { const v = document.getElementById('vignette'); if (v) v.style.display = on ? '' : 'none'; },
   flare: (v) => { flareU.uFlareStrength.value = v; return v; },
-  three: { THREE, scene, camera, renderer, composer, bloom, gradePass, gunGroup, vms },
+  three: { THREE, scene, camera, renderer, composer, bloom, gradePass, gunGroup, vms, sightCam, sightRT },
   harborProps: () => harborProps,
   yardProps: () => yardProps,
 };
